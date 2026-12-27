@@ -1,0 +1,228 @@
+/// Your mic, your mix. No arguments opens the window; anything else is a command.
+namespace talkback
+
+/// Reads the desktop's colors; keeps `now` when there is no theme or it is half written.
+fn look(path: str, now: talkback.theme.Theme) -> talkback.theme.Theme needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text == "" { return now }
+    talkback.theme.from_scheme(text) ?? now
+}
+
+fn shell(a: talkback.window.App, mut sh: ui.app.Shell<ui.app.Main, talkback.window.Msg>) {
+    sh.window_with(ui.app.MAIN, "Talkback", ui.app.WindowSpec {
+        kind: .Standard { initial_size: ui.app.Size { w: 780.0, h: 518.0 }, min: .Some(ui.app.Size { w: 620.0, h: 420.0 }) }
+        theme: if a.theme.dark { .Dark } else { .Light }
+    })
+    sh.every("frame", std.time.millis(16), .Frame)
+    sh.every("look", std.time.millis(500), .Look)
+}
+
+/// `--page Mix` opens the window there; `--demo [step, Mix or Menu]` shows made-up sound; `--colors FILE` uses another theme file.
+fn option(args: Vec<str>, name: str) -> Option<str> {
+    for i in 0..args.len() {
+        if args[i] == name { return .Some(if i + 1 < args.len() { args[i + 1].clone() } else { "" }) }
+    }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() == 1 && args[0] == "tray" { provide { tray.Bus } { return talkback.indicator.run() } }
+    if args.len() > 0 && !args[0].starts_with("--") || option(args, "--help") is .Some(_) { return talkback.commands.run(args) }
+    let p = talkback.store.places()
+    if option(args, "--colors") is .Some(c) { p.colors = c.clone() }
+    provide { ui.WindowHost } {
+        if option(args, "--demo") is .Some(what) { return show_demo(p, what, option(args, "--headless-render") is .Some(_)) }
+        try { open_window(p, option(args, "--page") ?? "")? } catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("talkback: could not run $path; is PipeWire installed?"); 1 } }
+    }
+}
+
+fn show_demo(p: talkback.store.Places, what: str, still: bool) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Process, ui.WindowHost } {
+    let shelf = talkback.icons.Shelf {}
+    let a = talkback.window.new_app(talkback.demo.settings(), look(p.colors, talkback.theme.fallback()))
+    a.live = true
+    a.rows = talkback.demo.rows()
+    a.bars = talkback.demo.bars()
+    let start: Vec<(f32, f32)> = []
+    for i in 0..talkback.sound.KEEP { start.push(talkback.demo.heard(i)) }
+    talkback.window.hear(mut a, start)
+    for st in talkback.settings.STEPS { if talkback.settings.step_name(st) == what { a.step = st } }
+    if what == "Mix" { a.tab = .Mix }
+    if what == "Menu" { a.menu = true }
+    if what == "Note" { a.step = .Eq; a.s.note = "Bell 300 Hz now -4 dB"; a.undo = .Some(talkback.demo.settings()) }
+    talkback.window.frame(mut a, std.sys.Clock.now())
+    let r = ui.app.Runner.open<ui.app.Main, talkback.window.Msg>()
+    defer r.close()
+    while r.next(
+        mut a,
+        shell,
+        { _id, a, mut v => talkback.window.draw(a, mut v) },
+        { mut a, move msg, mut _cmds =>
+            if msg is .Frame {
+                let more: Vec<(f32, f32)> = []
+                for i in a.heard..a.edge.to_u64() + 27 { more.push(talkback.demo.heard(i)) }
+                talkback.window.hear(mut a, more)
+                talkback.window.frame(mut a, std.sys.Clock.now())
+            }
+            if msg is .Look { a.theme = look(p.colors, a.theme) }
+            // The toolkit's screenshot mode clicks about by itself; keep the page that was asked for.
+            if !still { talkback.window.act(mut a, move msg) }
+        }
+    ) { dress(mut a, mut shelf, p, mut r) }
+    0
+}
+
+/// True once for each request to close.
+fn take_close(p: talkback.store.Places) -> bool needs { std.sys.Fs } {
+    let f = talkback.indicator.close_file(p)
+    if !(std.sys.Fs.exists(f) ?? false) { return false }
+    std.sys.Fs.remove(f) ?? ()
+    true
+}
+
+/// The window's own bookkeeping, next to what it shows.
+struct Desk {
+    graph: talkback.graph.Graph = talkback.graph.Graph {}
+    /// Which version of the settings file we last read or wrote.
+    stamp: u64 = 0
+    saved: u64 = 0
+    turned: u64 = 0
+    /// Tried to wire up the microphone at this time.
+    wired: u64 = 0
+    /// The same for the levels in the Mix.
+    leveled: u64 = 0
+    lanes: Vec<str> = []
+    heard: u64 = 0
+    started: u64 = 0
+}
+
+fn open_window(p: talkback.store.Places, page: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Env, ui.WindowHost } fails { std.sys.IoError } {
+    let a = talkback.window.new_app(talkback.store.load(p.settings) ?? talkback.settings.defaults(), look(p.colors, talkback.theme.fallback()))
+    let d = Desk { stamp: talkback.store.stamp(p.settings) }
+    a.step = .Gain
+    if page == "Mix" { a.tab = .Mix }
+    a.no_noise = !talkback.engine.has_noise_plugin()
+    a.no_bleed = talkback.engine.bleed_plugin() == ""
+    note_from_outside(mut a, p)
+    let _ = take_close(p)
+    let w = talkback.engine.watch()?
+    defer w.child.abort()
+    let ear = talkback.ear.open()?
+    defer ear.child.abort()
+    let levels = talkback.levels.open()?
+    defer levels.child.abort()
+    // Opening the app is asking for the mic. It stays on when the window closes; the switch at the top turns it off.
+    a.starting = talkback.engine.start()
+    d.started = std.sys.Clock.now()
+    let shelf = talkback.icons.Shelf {}
+    let r = ui.app.Runner.open<ui.app.Main, talkback.window.Msg>()
+    defer r.close()
+    while r.next(
+        mut a,
+        shell,
+        { _id, a, mut v => talkback.window.draw(a, mut v) },
+        { mut a, move msg, mut cmds =>
+            if msg is .Frame {
+                let now = std.sys.Clock.now()
+                talkback.window.hear(mut a, talkback.ear.hear(mut ear))
+                if ear.fresh {
+                    let bars: Vec<f32> = []
+                    talkback.sound.spectrum(ear.recent, mut bars)
+                    talkback.window.settle_bars(mut a, bars)
+                }
+                if talkback.engine.listen(mut w, mut d.graph, 0) is .Changed { talkback.window.show_graph(mut a, d.graph, now < d.turned + 400000000) }
+                tend(mut a, mut d, mut ear, p, now)
+                let dt = std.f32.min((now - d.heard).to_f32() / 1000000000.0, 0.1)
+                d.heard = now
+                talkback.window.show_levels(mut a, d.lanes, talkback.levels.read(mut levels), dt)
+                talkback.window.frame(mut a, now)
+            }
+            if msg is .Look {
+                a.theme = look(p.colors, a.theme)
+                // The icon in the bar asked to quit.
+                if take_close(p) { cmds.quit() }
+            }
+            talkback.window.act(mut a, move msg)
+        }
+    ) { dress(mut a, mut shelf, p, mut r) }
+    if a.dirty { talkback.store.save(p, p.settings, a.s)? }
+    0
+}
+
+/// Carries out what was clicked, and picks up what others changed.
+fn tend(mut a: talkback.window.App, mut d: Desk, mut ear: talkback.ear.Ear, p: talkback.store.Places, now: u64) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    if a.dirty && now >= d.saved + 30000000 {
+        d.saved = now
+        a.dirty = false
+        try { talkback.store.save(p, p.settings, a.s)? } catch { std.sys.IoError { .. } => { a.s.note = "Your settings could not be saved" } }
+        d.stamp = talkback.store.stamp(p.settings)
+    } else if !a.dirty {
+        let fresh = talkback.store.stamp(p.settings)
+        if fresh != d.stamp {
+            d.stamp = fresh
+            if talkback.store.load(p.settings) is .Some(s) {
+                a.s = s.clone()
+                if a.dot >= a.s.eq.bands.len() { a.dot = 0 }
+                note_from_outside(mut a, p)
+                talkback.window.show_graph(mut a, d.graph, false)
+            }
+        }
+    }
+    if a.turned.len() > 0 && now >= d.turned + 40000000 {
+        d.turned = now
+        for i in 0..a.turned.len() {
+            let (row, v) = a.turned[i]
+            // Only the newest position of each slider counts.
+            let last = true
+            for j in i + 1..a.turned.len() { if a.turned[j].0 == row { last = false } }
+            if last && row < a.rows.len() { talkback.commands.turn(talkback.commands.ids_of(d.graph, a.rows[row].name), v) }
+        }
+        a.turned.clear()
+    }
+    if a.want_power {
+        a.want_power = false
+        if a.live { let _ = talkback.engine.stop() } else { a.starting = talkback.engine.start(); d.started = now }
+    }
+    if a.starting && now > d.started + 5000000000 { a.starting = false }
+    // Listen to how loud everything is while the Mix is open.
+    if now >= d.leveled + 200000000 {
+        d.leveled = now
+        let running: Vec<str> = []
+        if a.tab is .Mix { for r in a.rows { if r.running { running.push(r.name.clone()) } } }
+        talkback.levels.seat(mut d.lanes, running)
+        let plan = talkback.wires.levels(d.graph, d.lanes)
+        for id in plan.cut { let _ = talkback.engine.quietly("pw-link", ["-d", "$id"]) }
+        for l in plan.add { let _ = talkback.engine.quietly("pw-link", ["${l.0}", "${l.1}"]) }
+    }
+    // Wire the microphone to the picture.
+    if now >= d.wired + 500000000 {
+        d.wired = now
+        let t = talkback.wires.tap(d.graph, a.s)
+        for id in t.cut { let _ = talkback.engine.quietly("pw-link", ["-d", "$id"]) }
+        for l in t.add { let _ = talkback.engine.quietly("pw-link", ["${l.0}", "${l.1}"]) }
+        // The cleaned mic leaves together with your voice, so its slider turns it down as well.
+        ear.clean = 0.0
+        if talkback.wires.clean_port(d.graph) is .Some(_) && talkback.graph.find(d.graph, talkback.chain.VOICE) is .Some(v) {
+            if v.volume > 0.05 { ear.clean = 1.0 / (v.volume * v.volume * v.volume) }
+        }
+    }
+}
+
+/// Fetches missing app icons, one at a time so the window never waits long.
+fn dress(mut a: talkback.window.App, mut shelf: talkback.icons.Shelf, p: talkback.store.Places, mut r: ui.app.Runner<ui.app.Main, talkback.window.Msg>) needs { std.sys.Env, std.sys.Fs, std.sys.Process, ui.WindowHost } {
+    if !(a.tab is .Mix) { return }
+    for row in a.rows {
+        if row.names.len() == 0 || talkback.window.icon_of(a, row.name) is .Some(_) { continue }
+        if talkback.icons.fetch(mut shelf, row.names, p.engine_dir) is .Some(rgba) {
+            let id = ui.ImageId.none()
+            let _ = r.with_window(ui.app.MAIN) { mut sh => id = sh.upload_image(rgba.view_of(), talkback.icons.SIZE, talkback.icons.SIZE) }
+            if !id.is_none() { a.icons.push((row.name.clone(), id)) }
+            return
+        }
+    }
+}
+
+/// Offers Undo when the last change came from somewhere else.
+fn note_from_outside(mut a: talkback.window.App, p: talkback.store.Places) needs { std.sys.Fs } {
+    a.undo = if a.s.note == "" { .None } else { talkback.store.load(p.before) }
+}

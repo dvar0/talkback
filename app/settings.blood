@@ -1,0 +1,396 @@
+/// Everything the user can change, in one small file that people and agents can both read.
+namespace talkback.settings
+
+/// The steps your voice goes through, in order.
+@derive(Copy, Eq, Show)
+pub enum Step { Bleed, Gain, Noise, Gate, Eq, Comp, Limit }
+
+pub const STEPS: [Step; 7] = [.Bleed, .Gain, .Noise, .Gate, .Eq, .Comp, .Limit]
+
+/// What one EQ dot does.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Shape { LowCut, LowShelf, Bell, HighShelf }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Band {
+    shape: Shape = .Bell
+    freq: f32 = 1000.0
+    db: f32 = 0.0
+    width: f32 = 0.7
+}
+
+/// Takes what your speakers play back out of the mic. It learns the room by itself, so there is nothing to turn.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Bleed { on: bool = true }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Gain { on: bool = true, boost: f32 = 12.0 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Noise { on: bool = false, strictness: f32 = 70.0, hold: f32 = 200.0 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Gate { on: bool = false, opens_at: f32 = -42.0, turns_down: f32 = 24.0, stays_open: f32 = 150.0, fades_out: f32 = 120.0 }
+
+@derive(Eq, Show, std.Json)
+pub struct Equalizer { on: bool = false, bands: Vec<Band> = [] }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Comp { on: bool = false, starts_at: f32 = -20.0, strength: f32 = 4.0, reacts_in: f32 = 8.0, lets_go_in: f32 = 120.0, make_up: f32 = 3.0 }
+
+@derive(Copy, Eq, Show, std.Json)
+pub struct Limit { on: bool = true, never_above: f32 = -3.0, lets_go_in: f32 = 10.0 }
+
+/// Where one sound goes: `me` is your headphones, `them` is the virtual mic other people hear.
+@derive(Eq, Show, std.Json)
+pub struct Route { app: str = "", me: bool = true, them: bool = false }
+
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    bleed: Bleed = Bleed {}
+    gain: Gain = Gain {}
+    noise: Noise = Noise {}
+    gate: Gate = Gate {}
+    eq: Equalizer = Equalizer {}
+    comp: Comp = Comp {}
+    limit: Limit = Limit {}
+    /// The microphone to use: a PipeWire node name, or empty for the system default.
+    device: str = ""
+    /// Which of the device's inputs has the mic on it, counted from 1.
+    input: u64 = 2
+    hear_myself: bool = false
+    they_hear_me: bool = true
+    scene: str = "Just talking"
+    routes: Vec<Route> = []
+    /// What changed last when it was not you who changed it. Shown in the window with an Undo.
+    note: str = ""
+}
+
+/// The one name of your own voice in the Mix.
+pub const MY_MIC: str = "My mic"
+
+/// A first start only takes out the speakers, makes the voice louder and keeps it from clipping. The other steps are off, with values worth trying.
+pub fn defaults() -> Settings {
+    Settings {
+        eq: Equalizer { bands: [
+            Band { shape: .LowCut, freq: 80.0, width: 1.0 },
+            Band { shape: .Bell, freq: 300.0, db: -4.0 },
+            Band { shape: .Bell, freq: 3600.0, db: 3.5, width: 0.9 },
+            Band { shape: .HighShelf, freq: 10000.0, db: 2.5, width: 1.0 },
+        ] }
+    }
+}
+
+/// One thing you can turn. The window, the command line and the docs all read this same list.
+@derive(Copy, Eq, Show)
+pub enum Knob {
+    Boost
+    Strictness, NoiseHold
+    OpensAt, TurnsDown, StaysOpen, FadesOut
+    Freq, Amount, Width
+    StartsAt, Strength, ReactsIn, CompLetsGo, MakeUp
+    NeverAbove, LimitLetsGo
+}
+
+@derive(Copy, Eq, Show)
+pub enum Unit { Db, SignedDb, Ms, Percent, Hz, Octaves, Ratio }
+
+pub struct Spec {
+    step: Step
+    /// What the command line calls it, as in `talkback set gate.opens-at -40`.
+    key: str
+    label: str
+    lo: f32
+    hi: f32
+    unit: Unit
+    /// Equal distances multiply instead of add.
+    log: bool = false
+}
+
+pub fn knobs(step: Step) -> Vec<Knob> {
+    match step {
+        .Bleed => []
+        .Gain => [.Boost]
+        .Noise => [.Strictness, .NoiseHold]
+        .Gate => [.OpensAt, .TurnsDown, .StaysOpen, .FadesOut]
+        .Eq => [.Freq, .Amount, .Width]
+        .Comp => [.StartsAt, .Strength, .ReactsIn, .CompLetsGo, .MakeUp]
+        .Limit => [.NeverAbove, .LimitLetsGo]
+    }
+}
+
+pub fn spec(k: Knob) -> Spec {
+    match k {
+        .Boost => Spec { step: .Gain, key: "gain.boost", label: "Boost", lo: 0.0, hi: 30.0, unit: .SignedDb }
+        .Strictness => Spec { step: .Noise, key: "noise.strictness", label: "Strictness", lo: 0.0, hi: 99.0, unit: .Percent }
+        .NoiseHold => Spec { step: .Noise, key: "noise.hold", label: "Hold after speech", lo: 0.0, hi: 1000.0, unit: .Ms }
+        .OpensAt => Spec { step: .Gate, key: "gate.opens-at", label: "Opens at", lo: -70.0, hi: -15.0, unit: .Db }
+        .TurnsDown => Spec { step: .Gate, key: "gate.turns-down", label: "Turns down by", lo: 0.0, hi: 60.0, unit: .Db }
+        .StaysOpen => Spec { step: .Gate, key: "gate.stays-open", label: "Stays open", lo: 0.0, hi: 800.0, unit: .Ms }
+        .FadesOut => Spec { step: .Gate, key: "gate.fades-out", label: "Fades out over", lo: 10.0, hi: 800.0, unit: .Ms }
+        .Freq => Spec { step: .Eq, key: "eq.frequency", label: "Frequency", lo: 25.0, hi: 18000.0, unit: .Hz, log: true }
+        .Amount => Spec { step: .Eq, key: "eq.amount", label: "Amount", lo: -12.0, hi: 12.0, unit: .SignedDb }
+        .Width => Spec { step: .Eq, key: "eq.width", label: "Width", lo: 0.15, hi: 3.0, unit: .Octaves }
+        .StartsAt => Spec { step: .Comp, key: "comp.starts-at", label: "Starts at", lo: -45.0, hi: 0.0, unit: .Db }
+        .Strength => Spec { step: .Comp, key: "comp.strength", label: "Strength", lo: 1.0, hi: 12.0, unit: .Ratio }
+        .ReactsIn => Spec { step: .Comp, key: "comp.reacts-in", label: "Reacts in", lo: 1.0, hi: 80.0, unit: .Ms }
+        .CompLetsGo => Spec { step: .Comp, key: "comp.lets-go-in", label: "Lets go in", lo: 20.0, hi: 800.0, unit: .Ms }
+        .MakeUp => Spec { step: .Comp, key: "comp.make-up", label: "Make-up", lo: 0.0, hi: 18.0, unit: .SignedDb }
+        .NeverAbove => Spec { step: .Limit, key: "limit.never-above", label: "Never louder than", lo: -24.0, hi: 0.0, unit: .Db }
+        .LimitLetsGo => Spec { step: .Limit, key: "limit.lets-go-in", label: "Lets go in", lo: 1.0, hi: 20.0, unit: .Ms }
+    }
+}
+
+/// `band` is the EQ dot the three EQ knobs act on; the others ignore it.
+pub fn read(s: Settings, k: Knob, band: u64) -> f32 {
+    let b = if band < s.eq.bands.len() { s.eq.bands[band] } else { Band {} }
+    match k {
+        .Boost => s.gain.boost
+        .Strictness => s.noise.strictness
+        .NoiseHold => s.noise.hold
+        .OpensAt => s.gate.opens_at
+        .TurnsDown => s.gate.turns_down
+        .StaysOpen => s.gate.stays_open
+        .FadesOut => s.gate.fades_out
+        .Freq => b.freq
+        .Amount => b.db
+        .Width => b.width
+        .StartsAt => s.comp.starts_at
+        .Strength => s.comp.strength
+        .ReactsIn => s.comp.reacts_in
+        .CompLetsGo => s.comp.lets_go_in
+        .MakeUp => s.comp.make_up
+        .NeverAbove => s.limit.never_above
+        .LimitLetsGo => s.limit.lets_go_in
+    }
+}
+
+pub fn write(mut s: Settings, k: Knob, band: u64, value: f32) {
+    let sp = spec(k)
+    let v = clamp(value, sp.lo, sp.hi)
+    let has = band < s.eq.bands.len()
+    match k {
+        .Boost => s.gain.boost = v
+        .Strictness => s.noise.strictness = v
+        .NoiseHold => s.noise.hold = v
+        .OpensAt => s.gate.opens_at = v
+        .TurnsDown => s.gate.turns_down = v
+        .StaysOpen => s.gate.stays_open = v
+        .FadesOut => s.gate.fades_out = v
+        .Freq => if has { s.eq.bands[band].freq = v }
+        .Amount => if has && !(s.eq.bands[band].shape is .LowCut) { s.eq.bands[band].db = v }
+        .Width => if has { s.eq.bands[band].width = v }
+        .StartsAt => s.comp.starts_at = v
+        .Strength => s.comp.strength = v
+        .ReactsIn => s.comp.reacts_in = v
+        .CompLetsGo => s.comp.lets_go_in = v
+        .MakeUp => s.comp.make_up = v
+        .NeverAbove => s.limit.never_above = v
+        .LimitLetsGo => s.limit.lets_go_in = v
+    }
+}
+
+pub fn is_on(s: Settings, step: Step) -> bool {
+    match step {
+        .Bleed => s.bleed.on
+        .Gain => s.gain.on
+        .Noise => s.noise.on
+        .Gate => s.gate.on
+        .Eq => s.eq.on
+        .Comp => s.comp.on
+        .Limit => s.limit.on
+    }
+}
+
+pub fn set_on(mut s: Settings, step: Step, on: bool) {
+    match step {
+        .Bleed => s.bleed.on = on
+        .Gain => s.gain.on = on
+        .Noise => s.noise.on = on
+        .Gate => s.gate.on = on
+        .Eq => s.eq.on = on
+        .Comp => s.comp.on = on
+        .Limit => s.limit.on = on
+    }
+}
+
+pub fn step_name(step: Step) -> str {
+    match step {
+        .Bleed => "Bleed"
+        .Gain => "Gain"
+        .Noise => "Noise"
+        .Gate => "Gate"
+        .Eq => "EQ"
+        .Comp => "Comp"
+        .Limit => "Limit"
+    }
+}
+
+pub fn clamp(v: f32, lo: f32, hi: f32) -> f32 {
+    if !(v > lo) { lo } else if v > hi { hi } else { v }
+}
+
+/// Where `value` sits between the knob's ends, from 0 to 1.
+pub fn to_ratio(sp: Spec, value: f32) -> f32 {
+    let v = clamp(value, sp.lo, sp.hi)
+    if sp.log {
+        std.f32.ln(v / sp.lo) / std.f32.ln(sp.hi / sp.lo)
+    } else {
+        (v - sp.lo) / (sp.hi - sp.lo)
+    }
+}
+
+pub fn from_ratio(sp: Spec, ratio: f32) -> f32 {
+    let r = clamp(ratio, 0.0, 1.0)
+    if sp.log {
+        sp.lo * std.f32.pow(sp.hi / sp.lo, r)
+    } else {
+        sp.lo + r * (sp.hi - sp.lo)
+    }
+}
+
+/// Rounds to `places` decimals, dropping a trailing ".0".
+pub fn number(v: f32, places: u32) -> str {
+    let scale: f32 = if places == 0 { 1.0 } else if places == 1 { 10.0 } else { 100.0 }
+    let neg = v < 0.0
+    let n = std.f32.round((if neg { -v } else { v }) * scale).to_u64()
+    let sign = if neg && n > 0 { "-" } else { "" }
+    if places == 0 { return "$sign$n" }
+    let d = scale.to_u64()
+    let whole = n / d
+    let part = n % d
+    if part == 0 { return "$sign$whole" }
+    if places == 2 && part < 10 { return "$sign$whole.0$part" }
+    if places == 2 && part % 10 == 0 { return "$sign$whole.${part / 10}" }
+    "$sign$whole.$part"
+}
+
+/// The value the way a person would say it.
+pub fn say(unit: Unit, v: f32) -> str {
+    match unit {
+        .Db => "${number(v, 0)} dB"
+        .SignedDb => {
+            let n = number(v, 1)
+            if v > 0.0 && n != "0" { "+$n dB" } else { "$n dB" }
+        }
+        .Ms => "${number(v, 0)} ms"
+        .Percent => "${number(v, 0)}%"
+        .Hz => if v < 1000.0 { "${number(v, 0)} Hz" } else { "${number(v / 1000.0, 1)} kHz" }
+        .Octaves => "${number(v, 1)} oct"
+        .Ratio => "${number(v, 1)} : 1"
+    }
+}
+
+/// What is sent where, and to whom.
+pub fn route_of(s: Settings, app: str) -> Route {
+    if app == MY_MIC { return Route { app: MY_MIC, me: s.hear_myself, them: s.they_hear_me } }
+    for r in s.routes { if r.app == app { return r.clone() } }
+    Route { app: app.clone() }
+}
+
+pub fn set_route(mut s: Settings, app: str, me: bool, them: bool) {
+    if app == MY_MIC {
+        s.hear_myself = me
+        s.they_hear_me = them
+        return
+    }
+    for i in 0..s.routes.len() {
+        if s.routes[i].app == app {
+            s.routes[i].me = me
+            s.routes[i].them = them
+            return
+        }
+    }
+    s.routes.push(Route { app: app.clone(), me, them })
+}
+
+/// A setup: who other people hear, chosen in one go.
+pub struct Scene { name: str, them: Vec<str> }
+
+pub fn scenes() -> Vec<Scene> {
+    [
+        Scene { name: "Just talking", them: [MY_MIC] },
+        Scene { name: "Freestyle", them: ["FL Studio", "Zen"] },
+        Scene { name: "Game night", them: [MY_MIC, "YARG"] },
+    ]
+}
+
+/// Switches to the scene called `name`. False when there is none.
+pub fn use_scene(mut s: Settings, name: str) -> bool {
+    for sc in scenes() {
+        if sc.name == name {
+            s.they_hear_me = false
+            for i in 0..s.routes.len() { s.routes[i].them = false }
+            for app in sc.them {
+                let was = route_of(s, app)
+                set_route(mut s, app, was.me, true)
+            }
+            s.scene = name.clone()
+            return true
+        }
+    }
+    false
+}
+
+/// The settings as text with one setting per line, so a person can read and edit the file.
+pub fn to_text(s: Settings) -> str { pretty(std.json.encode(s)) }
+
+pub fn from_text(text: str) -> Settings fails { std.json.Bad } {
+    let s = std.json.decode<Settings>(text)?
+    for i in 0..s.eq.bands.len() {
+        let b = s.eq.bands[i]
+        s.eq.bands[i].freq = clamp(b.freq, 25.0, 18000.0)
+        s.eq.bands[i].db = clamp(b.db, -12.0, 12.0)
+        s.eq.bands[i].width = clamp(b.width, 0.15, 3.0)
+    }
+    for st in STEPS {
+        if !(st is .Eq) { for k in knobs(st) { write(mut s, k, 0, read(s, k, 0)) } }
+    }
+    s
+}
+
+/// Lays compact JSON out over lines. Lists of bands and routes keep each item on one line.
+pub fn pretty(json: str) -> str {
+    let out: Vec<u8> = []
+    let depth: u64 = 0
+    let quoted = false
+    let escaped = false
+    for i in 0..json.len() {
+        let c = json.byte(i)
+        if quoted {
+            out.push(c)
+            if escaped { escaped = false } else if c == '\\' { escaped = true } else if c == '"' { quoted = false }
+            continue
+        }
+        let flat = depth > 2
+        if c == '"' {
+            quoted = true
+            out.push(c)
+        } else if c == '{' || c == '[' {
+            out.push(c)
+            depth += 1
+            let next = if i + 1 < json.len() { json.byte(i + 1) } else { 0u8 }
+            if depth <= 2 && next != ']' && next != '}' { line(mut out, depth) }
+        } else if c == '}' || c == ']' {
+            depth -= 1
+            let prev = json.byte(i - 1)
+            if depth < 2 && prev != '[' && prev != '{' { line(mut out, depth) }
+            out.push(c)
+        } else if c == ',' {
+            out.push(c)
+            if flat { out.push(' ') } else { line(mut out, depth) }
+        } else if c == ':' {
+            out.push(c)
+            out.push(' ')
+        } else {
+            out.push(c)
+        }
+    }
+    out.push('\n')
+    std.bytes.to_str(out.view_of()) ?? json.clone()
+}
+
+priv fn line(mut out: Vec<u8>, depth: u64) {
+    out.push('\n')
+    for _ in 0..depth { out.push(' '); out.push(' ') }
+}

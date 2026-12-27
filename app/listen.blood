@@ -1,0 +1,105 @@
+/// `talkback listen`: hears you talk for a while and says what it measured. The sound stays in memory and is
+/// gone when the command ends.
+namespace talkback.listen
+
+/// What the listening program is called in PipeWire.
+pub const NAME: str = "talkback.listen"
+
+/// What was heard: the bare mic, the mic after Bleed, and what other people get.
+struct Heard { raw: Vec<f32> = [], clean: Vec<f32> = [], sent: Vec<f32> = [], bytes: Vec<u8> = [], lane: u64 = 0 }
+
+fn take(mut h: Heard, bytes: [u8]) {
+    for i in 0..bytes.len() {
+        h.bytes.push(bytes[i])
+        if h.bytes.len() < 4 { continue }
+        let bits = h.bytes[0].to_u32() | (h.bytes[1].to_u32() << 8) | (h.bytes[2].to_u32() << 16) | (h.bytes[3].to_u32() << 24)
+        h.bytes.clear()
+        let x = std.f32.from_bits(bits)
+        let x = if std.f32.is_finite(x) { x } else { 0.0 }
+        if h.lane == 0 { h.raw.push(x) } else if h.lane == 1 { h.clean.push(x) } else { h.sent.push(x) }
+        h.lane = (h.lane + 1) % 3
+    }
+}
+
+/// Tells the person at the desk, who may not be looking at the terminal.
+fn tell(title: str, more: str) needs { std.sys.Process } {
+    let _ = talkback.engine.quietly("notify-send", ["-a", "Talkback", "-i", "audio-input-microphone", "-t", "4000", title.clone(), more.clone()])
+}
+
+/// How loud `My mic` is turned, as sound counts it. The two voices come out behind that slider.
+fn slider(g: talkback.graph.Graph) -> f32 {
+    if talkback.graph.find(g, talkback.chain.VOICE) is .Some(v) { v.volume * v.volume * v.volume } else { 0.0 }
+}
+
+fn wired(g: talkback.graph.Graph) -> bool {
+    if talkback.graph.find(g, NAME) is .Some(n) {
+        for p in talkback.graph.ports_of(g, n.id, false) {
+            let there = false
+            for l in g.links { if l.to == p { there = true } }
+            if !there { return false }
+        }
+        return talkback.graph.ports_of(g, n.id, false).len() == 3
+    }
+    false
+}
+
+pub struct Trouble { why: str }
+
+pub fn run(s: talkback.settings.Settings, seconds: u64) -> talkback.measure.Report needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { Trouble, std.sys.IoError } {
+    let g = talkback.graph.Graph {}
+    let w = talkback.engine.watch()?
+    defer w.child.abort()
+    let _ = talkback.engine.listen(mut w, mut g, 3000000000)
+    if talkback.graph.find(g, talkback.chain.VOICE) is .None { fail Trouble { why: "the mic is off; 'talkback on' starts it" } }
+    if talkback.graph.find(g, NAME) is .Some(_) { fail Trouble { why: "someone is already listening" } }
+    if slider(g) < 0.0001 { fail Trouble { why: "My mic is turned all the way down; try 'talkback volume My mic 100'" } }
+
+    let c = talkback.engine.helper("pw-record")
+    let props = "{ node.name = $NAME node.description = \"Talkback listening\" node.autoconnect = false }"
+    for a in ["--raw", "--rate", "48000", "--channels", "3", "--channel-map", "FL,FR,FC", "--format", "f32", "--latency", "1024", "--target", "0", "-P", props, "-"] {
+        std.sys.arg(mut c, a)
+    }
+    let o = std.sys.SpawnOptions.piped()
+    o.stdin = .Null
+    o.stderr = .Null
+    let rec = std.sys.spawn_io(c, o)?
+    defer rec.abort()
+
+    let until = std.sys.Clock.now() + 4000000000
+    while !wired(g) {
+        if std.sys.Clock.now() > until { fail Trouble { why: "could not get to the microphone" } }
+        for l in talkback.wires.listen(g, s).add { let _ = talkback.engine.quietly("pw-link", ["${l.0}", "${l.1}"]) }
+        let _ = talkback.engine.listen(mut w, mut g, 200000000)
+    }
+    let h = Heard {}
+    let buf = std.bytes.Bytes.new()
+    std.sys.Stdio.eprintln("Listening for $seconds seconds. Talk the way you normally do.")
+    tell("Listening for $seconds seconds", "Talk the way you normally do.")
+    // The first half second still has the wires snapping in; it is thrown away below.
+    let skip: u64 = 24000
+    let want = seconds * 48000 + skip
+    let last = std.sys.Clock.now() + (seconds + 5) * 1000000000
+    while h.sent.len() < want && std.sys.Clock.now() < last {
+        buf.clear()
+        let n: u64 = try { rec.read_stdout_within(mut buf, 200000000)? } catch { std.sys.IoError { kind, .. } => if kind is .TimedOut { continue } else { 0 } }
+        if n == 0 { break }
+        take(mut h, buf.view_of())
+    }
+    let _ = talkback.engine.listen(mut w, mut g, 0)
+    let whole = h.sent.len() >= want && wired(g)
+    tell(if whole { "Done listening" } else { "Listening stopped early" }, "The recording is already gone.")
+    if !whole { fail Trouble { why: "the sound stopped halfway; try again" } }
+
+    let up = 1.0 / slider(g)
+    let bare = talkback.wires.clean_port(g) is .None
+    let raw: Vec<f32> = []
+    let clean: Vec<f32> = []
+    let sent: Vec<f32> = []
+    for i in skip..want {
+        raw.push(h.raw[i])
+        clean.push(if bare { h.raw[i] } else { h.clean[i] * up })
+        sent.push(h.sent[i])
+    }
+    if talkback.measure.report(raw, clean, sent, s) is .Some(r) { return r.clone() }
+    fail Trouble { why: "there was too little talking to measure; try again and keep talking" }
+}

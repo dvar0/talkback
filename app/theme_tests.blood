@@ -1,0 +1,20 @@
+namespace talkback.theme
+
+test "reads the desktop's colors" {
+    let t = from_scheme("{\"mode\":\"light\",\"colours\":{\"surface\":\"fbf1c7\",\"onSurface\":\"654735\",\"onSurfaceVariant\":\"71665a\",\"primary\":\"6c782e\"}}")?
+    assert !t.dark
+    assert t.bg == rgb(0xfbf1c7u32)
+    assert t.ink == rgb(0x654735u32)
+}
+
+test "a missing color keeps the fallback" {
+    let t = from_scheme("{\"colours\":{}}")?
+    assert t == fallback()
+}
+
+test "reads and writes hex" {
+    assert parse_hex("#ff8000") == .Some(0xff8000u32)
+    assert parse_hex("6c782e") == .Some(0x6c782eu32)
+    assert parse_hex("xyz") == .None
+    assert hex(rgb(0x6c782eu32)) == 0x6c782eu32
+}

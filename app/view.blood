@@ -1,0 +1,393 @@
+/// How the window looks.
+namespace talkback.window
+
+pub const HEAD: f32 = 60.0
+/// The step names and the row of sliders under the picture.
+pub const FOOT: f32 = 152.0
+
+pub fn draw(a: App, mut v: ui.View<Msg>) {
+    let t = a.theme
+    let w = v.width()
+    let h = v.height()
+    let root = v.style(ui.Style { bg: .Some(t.bg), color: .Some(t.ink), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            header(a, mut v)
+            match a.tab {
+                .Mic => mic_page(a, mut v, w, std.f32.max(h - HEAD - FOOT, 120.0))
+                .Mix => mix_page(a, mut v, w)
+            }
+        }
+        if a.menu { scene_menu(a, mut v, w) }
+    }
+}
+
+priv fn header(a: App, mut v: ui.View<Msg>) {
+    let t = a.theme
+    let bar = v.style(ui.Style { pad: ui.Insets { left: 14.0, top: 0.0, right: 22.0, bottom: 0.0 } })
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(HEAD), align: .Center, gap: 4.0, style: bar }) { mut v =>
+        tab(a, mut v, "Mic", a.tab is .Mic, .ShowTab(.Mic))
+        tab(a, mut v, "Mix", a.tab is .Mix, .ShowTab(.Mix))
+        v.space()
+        if a.live {
+            scene_button(a, mut v)
+            pill(a, mut v, "hear", "Hear myself", a.s.hear_myself, .HearMyself)
+            v.spacer("gap", .Fixed(16.0), .Fixed(1.0))
+        }
+        let say = if a.live { "Mic on" } else if a.starting { "Starting" } else { "Mic off" }
+        v.text("state", say, v.style(ui.Style { color: .Some(if a.live { t.ink } else { t.soft }), font: ui.Font.sized(14.0, ui.FACE_REGULAR) }))
+        v.spacer("gap2", .Fixed(4.0), .Fixed(1.0))
+        toggle(a, mut v, "power", "Virtual mic", a.live || a.starting, .Power)
+    }
+}
+
+/// The scene's name with a small arrow, so it reads as a menu.
+priv fn scene_button(a: App, mut v: ui.View<Msg>) {
+    let t = a.theme
+    v.stack("scene", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(t.track), hover_bg: .Some(ui.Color.mix_srgb(t.track, t.deep, 0.18)), color: .Some(t.ink), corners: .Capsule
+            pad: ui.Insets { left: 16.0, top: 8.0, right: 34.0, bottom: 8.0 }, font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+        })
+        v.button_styled("tap", a.s.scene, st, .Menu)
+        v.row("arrow", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End }) { mut v =>
+            v.decorative()
+            v.canvas_static("v", ui.Size { w: 32.0, h: 16.0 }) { mut c =>
+                let line = ui.canvas.StrokeStyle { width: 1.7, ink: t.soft, caps: ui.CAP_ROUND }
+                c.line(ui.canvas.Pt.new(6.0, 6.5), ui.canvas.Pt.new(10.0, 10.5), line)
+                c.line(ui.canvas.Pt.new(10.0, 10.5), ui.canvas.Pt.new(14.0, 6.5), line)
+            }
+        }
+    }
+}
+
+priv fn tab(a: App, mut v: ui.View<Msg>, name: str, on: bool, move msg: Msg) {
+    let t = a.theme
+    let st = v.style(ui.Style {
+        color: .Some(if on { t.ink } else { t.soft }), hover_color: .Some(t.ink), bg: .Some(t.bg), radius: 8.0
+        pad: ui.Insets.xy(8.0, 6.0)
+        font: ui.Font.sized(17.0, if on { ui.FACE_SEMIBOLD } else { ui.FACE_REGULAR })
+    })
+    v.button_styled(name, name, st, move msg)
+}
+
+priv fn pill(a: App, mut v: ui.View<Msg>, key: str, name: str, on: bool, move msg: Msg) {
+    let t = a.theme
+    let bg = if on { t.ink } else { t.track }
+    let st = v.style(ui.Style {
+        bg: .Some(bg), hover_bg: .Some(ui.Color.mix_srgb(bg, t.deep, 0.18))
+        color: .Some(if on { t.bg } else { t.ink })
+        corners: .Capsule, pad: ui.Insets.xy(16.0, 8.0), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+    })
+    v.button_styled(key, name, st, move msg)
+}
+
+priv fn scene_menu(a: App, mut v: ui.View<Msg>, w: f32) {
+    let t = a.theme
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0u8) })
+    v.button_box("away", "Close menu", .Fill, .Fill, clear, .Menu)
+    let place = v.style(ui.Style { pad: ui.Insets { left: std.f32.max(w - 437.0, 12.0), top: HEAD - 8.0, right: 0.0, bottom: 0.0 } })
+    v.col("place", ui.Box { w: .Fill, h: .Hug, style: place }) { mut v =>
+        let card = v.style(ui.Style {
+            bg: .Some(t.pic), radius: 16.0, pad: ui.Insets.all(6.0)
+            shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.18
+        })
+        v.col("menu", ui.Box { w: .Fixed(176.0), h: .Hug, style: card }) { mut v =>
+            for sc in talkback.settings.scenes() {
+                let on = sc.name == a.s.scene
+                menu_item(a, mut v, sc.name, on, .Scene(sc.name.clone()))
+            }
+        }
+    }
+}
+
+priv fn menu_item(a: App, mut v: ui.View<Msg>, name: str, on: bool, move msg: Msg) {
+    let t = a.theme
+    let st = v.style(ui.Style {
+        bg: .Some(if on { t.track } else { t.pic }), hover_bg: .Some(t.track), color: .Some(t.ink), radius: 11.0
+        pad: ui.Insets.xy(12.0, 9.0), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+    })
+    v.button_box(name, name, .Fill, .Hug, st, move msg)
+}
+
+// The Mic page.
+
+priv fn words(a: App) -> str {
+    if a.s.note != "" { return a.s.note.clone() }
+    if a.step is .Noise && a.no_noise { return "Needs the package noise-suppression-for-voice" }
+    if a.step is .Bleed && a.no_bleed { return "Its plugin is missing; run tools/build" }
+    match a.step {
+        .Bleed => "Takes what your speakers play back out"
+        .Gain => "Makes your voice louder"
+        .Noise => "Removes room noise between words"
+        .Gate => "Quiet parts below the line go silent"
+        .Eq => "Drag a dot, double-click to add one"
+        .Comp => "Evens out the loud parts"
+        .Limit => "Nothing gets past the line"
+    }
+}
+
+priv fn mic_page(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let t = a.theme
+    let pic = v.style(ui.Style { bg: .Some(t.pic), clip_children: true })
+    v.stack("pic", ui.Box { w: .Fill, h: .Fixed(h), style: pic }) { mut v =>
+        v.stack("voice", ui.Box { w: .Fill, h: .Fill }) { mut v => draw_picture(a, mut v, w, h) }
+        let over = v.style(ui.Style { pad: ui.Insets { left: 22.0, top: 12.0, right: 22.0, bottom: 0.0 } })
+        v.row("over", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 8.0, style: over }) { mut v =>
+            let say = v.style(ui.Style { color: .Some(t.soft), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+            v.text("say", words(a), say)
+            if a.s.note != "" && a.undo is .Some(_) {
+                let st = v.style(ui.Style {
+                    bg: .Some(t.track), color: .Some(t.ink), corners: .Capsule
+                    pad: ui.Insets.xy(12.0, 5.0), font: ui.Font.sized(14.0, ui.FACE_REGULAR)
+                })
+                v.button_styled("undo", "Undo", st, .Undo)
+            }
+            v.space()
+            let name = talkback.settings.step_name(a.step)
+            let on = talkback.settings.is_on(a.s, a.step)
+            v.text("which", "$name ${if on { "on" } else { "off" }}", say)
+            toggle(a, mut v, "switch", name, on, .Switch)
+        }
+    }
+    steps(a, mut v)
+    sliders(a, mut v, w)
+}
+
+priv fn toggle(a: App, mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let t = a.theme
+    let slide = v.spring(key, if on { 1.0 } else { 0.0 }, motion.SETTLE)
+    v.stack(key, ui.Box { w: .Fixed(44.0), h: .Fixed(26.0) }) { mut v =>
+        let body = v.style(ui.Style {
+            bg: .Some(ui.Color.mix_srgb(t.track, t.deep, slide)), corners: .Capsule, font: ui.Font.sized(0.0, 0u8)
+        })
+        v.button_box("tap", label, .Fill, .Fill, body, msg)
+        v.describe_switch(on)
+        let place = v.style(ui.Style { pad: ui.Insets { left: 4.0 + 18.0 * slide, top: 4.0, right: 0.0, bottom: 0.0 } })
+        v.col("knob", ui.Box { w: .Fill, h: .Fill, style: place }) { mut v =>
+            v.decorative()
+            v.rect("k", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), style: v.style(ui.Style { bg: .Some(t.line), corners: .Circle }) })
+        }
+    }
+}
+
+priv fn steps(a: App, mut v: ui.View<Msg>) {
+    let t = a.theme
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 16.0, top: 12.0, right: 16.0, bottom: 0.0 } })
+    v.row("steps", ui.Box { w: .Fill, h: .Fixed(50.0), align: .Center, justify: .SpaceBetween, style: pad }) { mut v =>
+        for st in talkback.settings.STEPS {
+            let name = talkback.settings.step_name(st)
+            let here = st == a.step
+            let on = talkback.settings.is_on(a.s, st)
+            let ink = if here { t.bg } else if on { t.soft } else { ui.Color.mix_srgb(t.bg, t.soft, 0.45) }
+            let bg = if here { t.ink } else { t.bg }
+            let look = v.style(ui.Style {
+                bg: .Some(bg), hover_bg: .Some(if here { t.ink } else { t.track })
+                color: .Some(ink), corners: .Capsule
+                pad: ui.Insets.xy(18.0, 7.0), font: ui.Font.sized(15.0, ui.FACE_REGULAR)
+            })
+            v.button_styled(name, name, look, .Pick(st))
+        }
+    }
+}
+
+priv fn sliders(a: App, mut v: ui.View<Msg>, w: f32) {
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 18.0, right: 24.0, bottom: 0.0 } })
+    // A low cut only has a frequency.
+    let cut = a.step is .Eq && a.dot < a.s.eq.bands.len() && a.s.eq.bands[a.dot].shape is .LowCut
+    let list: Vec<talkback.settings.Knob> = if cut { [.Freq] } else { talkback.settings.knobs(a.step) }
+    let n = list.len().to_f32()
+    let each = std.f32.min((w - 48.0 - 26.0 * (n - 1.0)) / n, 204.0)
+    v.row("sliders", ui.Box { w: .Fill, h: .Fill, gap: 26.0, style: pad }) { mut v =>
+        if a.step is .Bleed {
+            let say = v.style(ui.Style { color: .Some(a.theme.soft), font: ui.Font.sized(14.0, ui.FACE_REGULAR) })
+            v.col("about", ui.Box { w: .Fill, h: .Hug, gap: 6.0 }) { mut v =>
+                v.text("a", "Nothing to set. It keeps learning how your speakers sound in your mic.", say)
+                v.text("b", "Moved the mic or changed the volume? Give it a second or two.", say)
+            }
+        }
+        for k in list {
+            let sp = talkback.settings.spec(k)
+            let value = talkback.settings.read(a.s, k, a.dot)
+            setting(a, mut v, sp.key, sp.label, talkback.settings.say(sp.unit, value), talkback.settings.to_ratio(sp, value), nudge_of(sp), each) { r =>
+                .Turn { knob: k, ratio: r }
+            }
+        }
+    }
+}
+
+/// One setting: its name, its value, and a slider. All of it can be dragged.
+priv fn setting(a: App, mut v: ui.View<Msg>, key: str, label: str, value: str, ratio: f32, nudge: f32, w: f32, send: |f32| -> Msg) {
+    let t = a.theme
+    v.stack(key, ui.Box { w: .Fixed(w), h: .Fixed(74.0) }) { mut v =>
+        grip(mut v, label, ratio, 8.0, nudge, send)
+        v.col("look", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.decorative()
+            v.text("label", label, v.style(ui.Style { color: .Some(t.soft), font: ui.Font.sized(14.0, ui.FACE_REGULAR) }))
+            v.text("value", value, v.style(ui.Style { color: .Some(t.ink), font: ui.Font.sized(21.0, ui.FACE_MEDIUM) }))
+            v.spacer("gap", .Fill, .Fixed(4.0))
+            track(a, mut v, w, ratio, 6.0, 8.0, t.deep, 0.0)
+        }
+    }
+}
+
+/// The invisible part of a slider: drag, arrow keys, Home and End. `edge` is the knob's radius, `nudge` one press of an arrow key.
+priv fn grip(mut v: ui.View<Msg>, label: str, ratio: f32, edge: f32, nudge: f32, send: |f32| -> Msg) {
+    let clear = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: ui.Font.sized(0.0, 0u8), pad: ui.Insets.zero() })
+    v.button_box("drag", label, .Fill, .Fill, clear, send(ratio))
+    v.describe_range(ratio, 0.0, 1.0, true, true)
+    v.on_drag { ev =>
+        if ev.kind is .Cancel || ev.kind is .End { .None } else {
+            let span = ev.rect.w - edge * 2.0
+            .Some(send(if span > 0.0 { (ev.x - ev.rect.x - edge) / span } else { 0.0 }))
+        }
+    }
+    v.on_key(.Left, ui.Mods {}, send(ratio - nudge))
+    v.on_key(.Down, ui.Mods {}, send(ratio - nudge))
+    v.on_key(.Right, ui.Mods {}, send(ratio + nudge))
+    v.on_key(.Up, ui.Mods {}, send(ratio + nudge))
+    v.on_key(.Home, ui.Mods {}, send(0.0))
+    v.on_key(.End, ui.Mods {}, send(1.0))
+}
+
+/// The visible part. `level` darkens the filled part up to how loud it is right now.
+priv fn track(a: App, mut v: ui.View<Msg>, w: f32, ratio: f32, thick: f32, knob: f32, fill: ui.Color, level: f32) {
+    let t = a.theme
+    let h = knob * 2.0 + 4.0
+    let at = knob + (w - knob * 2.0) * talkback.settings.clamp(ratio, 0.0, 1.0)
+    v.canvas_static("track", ui.Size { w, h }) { mut c =>
+        let r = thick / 2.0
+        let y = h / 2.0
+        bar(mut c, r, w - r, y, thick, t.track)
+        bar(mut c, r, at, y, thick, fill)
+        if level > 0.005 { bar(mut c, r, r + (at - r) * std.f32.min(level, 1.0), y, thick, loud(t)) }
+        dot(mut c, at, y, knob, t.line, ui.Color.mix_srgb(t.track, t.deep, 0.35))
+    }
+}
+
+priv fn bar(mut c: ui.canvas.Ctx, from: f32, to: f32, y: f32, thick: f32, ink: ui.Color) {
+    c.line(ui.canvas.Pt.new(from, y), ui.canvas.Pt.new(to, y), ui.canvas.StrokeStyle { width: thick, ink, caps: ui.CAP_ROUND })
+}
+
+// The Mix page.
+
+priv const NAME_W: f32 = 158.0
+priv const ICON_W: f32 = 32.0
+priv const HEAR_W: f32 = 66.0
+
+priv fn mix_page(a: App, mut v: ui.View<Msg>, w: f32) {
+    let t = a.theme
+    let pad = v.style(ui.Style { pad: ui.Insets { left: 24.0, top: 4.0, right: 24.0, bottom: 12.0 } })
+    let slide = std.f32.max(w - 48.0 - ICON_W - NAME_W - 46.0 - HEAR_W * 2.0 - 16.0 * 5.0, 60.0)
+    v.scroll("rows", ui.Box { w: .Fill, h: .Fill, style: pad }) { mut v =>
+        v.row("heads", ui.Box { w: .Fill, h: .Fixed(28.0), align: .Center, gap: 16.0 }) { mut v =>
+            v.space()
+            let st = v.style(ui.Style { color: .Some(t.soft), font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Center) })
+            v.text_box("me", "I hear", .Fixed(HEAR_W), .Hug, st)
+            v.text_box("them", "They hear", .Fixed(HEAR_W), .Hug, st)
+        }
+        for i in 0..a.rows.len() { mix_row(a, mut v, i, slide) }
+    }
+}
+
+priv fn mix_row(a: App, mut v: ui.View<Msg>, i: u64, slide: f32) {
+    let t = a.theme
+    let r = a.rows[i]
+    let to = talkback.settings.route_of(a.s, r.name)
+    let ink = if r.running { t.ink } else { t.soft }
+    v.row(r.name, ui.Box { w: .Fill, h: .Fixed(66.0), align: .Center, gap: 16.0 }) { mut v =>
+        face(a, mut v, r)
+        v.col("who", ui.Box { w: .Fixed(NAME_W), h: .Hug }) { mut v =>
+            v.text("name", r.name, v.style(ui.Style { color: .Some(ink), font: ui.Font.sized(16.0, ui.FACE_MEDIUM) }))
+            if r.note != "" {
+                v.text("note", r.note, v.style(ui.Style { color: .Some(t.soft), font: ui.Font.sized(13.0, ui.FACE_REGULAR) }))
+            }
+        }
+        if r.can_turn && r.running {
+            v.stack("volume", ui.Box { w: .Fixed(slide), h: .Fixed(36.0) }) { mut v =>
+                grip(mut v, "${r.name} volume", r.volume, 10.0, 0.02) { q => .Volume { row: i, ratio: q } }
+                v.row("look", ui.Box { w: .Fill, h: .Fill, align: .Center }) { mut v =>
+                    v.decorative()
+                    track(a, mut v, slide, r.volume, 14.0, 10.0, t.fill, r.level)
+                }
+            }
+            v.text_box("percent", "${(r.volume * 100.0 + 0.5).to_u64()}%", .Fixed(46.0), .Hug, v.style(ui.Style {
+                color: .Some(t.ink), font: ui.Font.aligned(14.0, ui.FACE_REGULAR, .Right)
+            }))
+        } else if r.running {
+            // No volume to set, but still worth seeing that it plays.
+            v.canvas_static("level", ui.Size { w: slide, h: 24.0 }) { mut c =>
+                bar(mut c, 3.0, slide - 3.0, 12.0, 6.0, t.track)
+                if r.level > 0.005 { bar(mut c, 3.0, 3.0 + (slide - 6.0) * r.level, 12.0, 6.0, loud(t)) }
+            }
+            v.spacer("no-volume", .Fixed(46.0), .Fixed(36.0))
+        } else {
+            v.spacer("no-volume", .Fixed(slide + 62.0), .Fixed(36.0))
+        }
+        round(a, mut v, "me", "I hear ${r.name}", to.me, false, false, .Me(i))
+        round(a, mut v, "them", "They hear ${r.name}", to.them && !r.kept_out, true, r.kept_out, .Them(i))
+    }
+}
+
+/// The program's icon, or a tile with its first letter.
+priv fn face(a: App, mut v: ui.View<Msg>, r: Row) {
+    let t = a.theme
+    if icon_of(a, r.name) is .Some(id) {
+        v.image_styled("icon", ui.Size { w: ICON_W, h: ICON_W }, id, v.style(ui.Style { opacity: if r.running { 1.0 } else { 0.45 } }))
+        return
+    }
+    let tile = v.style(ui.Style { bg: .Some(t.track), radius: 9.0 })
+    v.row("icon", ui.Box { w: .Fixed(ICON_W), h: .Fixed(ICON_W), align: .Center, justify: .Center, style: tile }) { mut v =>
+        v.decorative()
+        if r.name == talkback.settings.MY_MIC {
+            v.canvas_static("mic", ui.Size { w: 42.0, h: 42.0 }) { mut c => mic_icon(mut c, t.ink) }
+        } else if r.name.len() > 0 {
+            let first: u64 = 1
+            while first < r.name.len() && !ui.utf8_is_lead(r.name.byte(first)) { first += 1 }
+            v.text("letter", r.name[0..first], v.style(ui.Style { color: .Some(t.ink), font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD) }))
+        }
+    }
+}
+
+priv fn loud(t: talkback.theme.Theme) -> ui.Color { ui.Color.mix_srgb(t.fill, t.deep, 0.75) }
+
+/// A round button with a headphone or a mic on it.
+priv fn round(a: App, mut v: ui.View<Msg>, key: str, label: str, on: bool, is_mic: bool, shut: bool, move msg: Msg) {
+    let t = a.theme
+    v.row(key, ui.Box { w: .Fixed(HEAR_W), h: .Fixed(42.0), justify: .Center }) { mut v =>
+        v.stack("b", ui.Box { w: .Fixed(42.0), h: .Fixed(42.0) }) { mut v =>
+            let bg = if shut { t.bg } else if on { t.ink } else { t.track }
+            if !shut {
+                let st = v.style(ui.Style {
+                    bg: .Some(bg), hover_bg: .Some(ui.Color.mix_srgb(bg, t.deep, 0.18)), corners: .Circle, font: ui.Font.sized(0.0, 0u8)
+                })
+                v.button_box("tap", label, .Fill, .Fill, st, move msg)
+                v.describe_switch(on)
+            }
+            let ink = if shut { t.track } else if on { t.bg } else { t.soft }
+            v.canvas_static("icon", ui.Size { w: 42.0, h: 42.0 }) { mut c =>
+                if is_mic { mic_icon(mut c, ink) } else { phones_icon(mut c, ink) }
+            }
+            v.decorative()
+        }
+    }
+}
+
+priv fn pt(x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(11.5 + x * 0.79, 11.5 + y * 0.79) }
+
+priv fn phones_icon(mut c: ui.canvas.Ctx, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.7, ink, caps: ui.CAP_ROUND }
+    let cup = ui.canvas.StrokeStyle { width: 3.6, ink, caps: ui.CAP_ROUND }
+    c.arc(pt(12.0, 12.0), 8.0 * 0.79, std.f32.PI, std.f32.TAU, st)
+    c.line(pt(4.0, 12.0), pt(4.0, 16.0), st)
+    c.line(pt(20.0, 12.0), pt(20.0, 16.0), st)
+    c.line(pt(5.5, 15.5), pt(5.5, 18.0), cup)
+    c.line(pt(18.5, 15.5), pt(18.5, 18.0), cup)
+}
+
+priv fn mic_icon(mut c: ui.canvas.Ctx, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width: 1.7, ink, caps: ui.CAP_ROUND }
+    c.line(pt(12.0, 6.0), pt(12.0, 11.0), ui.canvas.StrokeStyle { width: 5.4, ink, caps: ui.CAP_ROUND })
+    c.arc(pt(12.0, 11.0), 7.0 * 0.79, 0.0, std.f32.PI, st)
+    c.line(pt(12.0, 18.0), pt(12.0, 21.0), st)
+}

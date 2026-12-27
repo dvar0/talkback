@@ -1,0 +1,156 @@
+namespace talkback.wires
+
+fn has(p: Plan, a: u64, b: u64) -> bool { p.add.contains((a, b)) }
+
+test "talking: input 2 into the effects, the voice to them, nothing else moves" {
+    let p = plan(talkback.graph.desk()?, talkback.settings.defaults())
+    assert p.add.len() == 3
+    assert has(p, 12, 61) && has(p, 71, 81) && has(p, 71, 82)
+    assert p.cut.len() == 0 && p.hush.len() == 0 && p.free.len() == 0
+}
+
+test "hearing yourself goes to the first two speakers" {
+    let s = talkback.settings.defaults()
+    s.hear_myself = true
+    let p = plan(talkback.graph.desk()?, s)
+    assert has(p, 71, 21) && has(p, 71, 22) && !has(p, 71, 23)
+}
+
+test "freestyle sends FL Studio and the browser, not the mic, and FL keeps playing for you" {
+    let s = talkback.settings.defaults()
+    assert talkback.settings.use_scene(mut s, "Freestyle")
+    let p = plan(talkback.graph.desk()?, s)
+    assert has(p, 31, 81) && has(p, 32, 82) && has(p, 41, 81) && has(p, 42, 82)
+    assert !has(p, 71, 81)
+    assert p.cut.len() == 0
+}
+
+test "Discord is never sent back to the people on the call" {
+    let s = talkback.settings.defaults()
+    talkback.settings.set_route(mut s, "Discord", true, true)
+    let p = plan(talkback.graph.desk()?, s)
+    assert !has(p, 51, 81) && !has(p, 52, 82)
+}
+
+test "wires that are no longer wanted are taken out, and right ones are left alone" {
+    let g = talkback.graph.desk()?
+    let more = "[${talkback.graph.link(100, 7, 71, 8, 81)}${talkback.graph.link(101, 3, 31, 8, 81)}{\"id\": 0, \"type\": \"x\"}]"
+    talkback.graph.update(mut g, std.bytes.of_str(more).view_of())?
+    let p = plan(g, talkback.settings.defaults())
+    assert p.cut == [101u64]
+    assert !has(p, 71, 81) && has(p, 71, 82)
+}
+
+test "a program you turn off goes to the dead end, and comes back" {
+    let g = talkback.graph.desk()?
+    let s = talkback.settings.defaults()
+    talkback.settings.set_route(mut s, "Zen", false, true)
+    let p = plan(g, s)
+    assert p.hush == [3u64]
+    assert has(p, 31, 81)
+    g.pins = [(3u64, 900u64)]
+    assert plan(g, s).hush.len() == 0
+    talkback.settings.set_route(mut s, "Zen", true, false)
+    assert plan(g, s).free == [3u64]
+}
+
+test "FL Studio has its own wires cut and put back" {
+    let g = talkback.graph.desk()?
+    let s = talkback.settings.defaults()
+    talkback.settings.set_route(mut s, "FL Studio", false, true)
+    assert plan(g, s).cut == [93u64]
+    g.links.clear()
+    talkback.settings.set_route(mut s, "FL Studio", true, true)
+    let p = plan(g, s)
+    assert has(p, 41, 21) && has(p, 42, 22)
+}
+
+test "our own virtual mic is never used as the microphone" {
+    let g = talkback.graph.desk()?
+    g.microphone = "talkback.out"
+    assert mic_port(g, talkback.settings.defaults()) is .None
+}
+
+test "levels: every program gets its lane, and closing the Mix lets go" {
+    let g = talkback.graph.desk()?
+    let more = "[{\"id\": 200, \"type\": \"PipeWire:Interface:Node\", \"info\": {\"props\": {\"node.name\": \"talkback.levels\"}}},"
+    for i in 0..3 {
+        more.push("{\"id\": ${210 + i}, \"type\": \"PipeWire:Interface:Port\", \"info\": {\"direction\": \"input\", \"props\": {\"format.dsp\": \"32 bit float mono audio\", \"node.id\": 200, \"port.id\": $i}}},")
+    }
+    more.push("${talkback.graph.link(300, 3, 31, 200, 210)}${talkback.graph.link(301, 7, 71, 200, 212)}{\"id\": 0, \"type\": \"x\"}]")
+    talkback.graph.update(mut g, std.bytes.of_str(more).view_of())?
+    let p = levels(g, ["Zen", "FL Studio", talkback.settings.MY_MIC])
+    assert p.add.len() == 3
+    assert has(p, 32, 210) && has(p, 41, 211) && has(p, 42, 211)
+    assert p.cut.len() == 0
+    assert levels(g, []).cut == [300u64, 301]
+    // The engine leaves the window's look at your voice alone.
+    assert plan(g, talkback.settings.defaults()).cut.len() == 0
+    // A program on other speakers is not touched.
+    g.speakers = "somewhere.else"
+    assert levels(g, ["Zen"]).add.len() == 0
+}
+
+/// The desk again, with the ports bleed removal adds.
+fn bleed_desk(more: str) -> talkback.graph.Graph fails { std.json.Bad } {
+    let g = talkback.graph.desk()?
+    let j = "["
+    for p in [(62u64, 6u64, 1u64, "input"), (63, 6, 2, "input"), (72, 7, 1, "output"), (45, 4, 2, "input")] {
+        j.push("{\"id\": ${p.0}, \"type\": \"PipeWire:Interface:Port\", \"info\": {\"direction\": \"${p.3}\", \"props\": {\"format.dsp\": \"32 bit float mono audio\", \"node.id\": ${p.1}, \"port.id\": ${p.2}}}},")
+    }
+    talkback.graph.update(mut g, std.bytes.of_str("$j$more{\"id\": 0, \"type\": \"x\"}]").view_of())?
+    g
+}
+
+test "bleed: hears what the speakers play, but never your own voice" {
+    let s = talkback.settings.defaults()
+    s.hear_myself = true
+    // Your own voice already goes to the speakers here.
+    let g = bleed_desk(talkback.graph.link(110, 7, 71, 2, 21))?
+    let p = plan(g, s)
+    assert has(p, 12, 61)
+    assert has(p, 31, 62) && has(p, 32, 63) && has(p, 41, 62)
+    assert !has(p, 71, 62) && !has(p, 71, 63)
+    // The second port of the voice is for the window alone.
+    assert has(p, 71, 81) && !has(p, 72, 81) && !has(p, 72, 82) && !has(p, 72, 22)
+}
+
+test "bleed: FL Studio stays out while it has your mic" {
+    let p = plan(bleed_desk(talkback.graph.link(110, 1, 12, 4, 45))?, talkback.settings.defaults())
+    assert !has(p, 41, 62) && has(p, 31, 62)
+}
+
+test "bleed: off lets go of every program" {
+    let s = talkback.settings.defaults()
+    s.bleed.on = false
+    let g = bleed_desk("${talkback.graph.link(110, 3, 31, 6, 62)}${talkback.graph.link(111, 1, 12, 6, 61)}")?
+    let p = plan(g, s)
+    assert p.cut == [110u64]
+    assert !has(p, 32, 63)
+}
+
+test "the window listens to the mic before and after bleed removal" {
+    let more = "{\"id\": 200, \"type\": \"PipeWire:Interface:Node\", \"info\": {\"props\": {\"node.name\": \"talkback.tap\"}}},"
+    for i in 0..2 {
+        more.push("{\"id\": ${210 + i}, \"type\": \"PipeWire:Interface:Port\", \"info\": {\"direction\": \"input\", \"props\": {\"format.dsp\": \"32 bit float mono audio\", \"node.id\": 200, \"port.id\": $i}}},")
+    }
+    more.push(talkback.graph.link(300, 7, 72, 200, 211))
+    let g = bleed_desk(more)?
+    let p = tap(g, talkback.settings.defaults())
+    assert p.add == [(12u64, 210u64)] && p.cut.len() == 0
+    assert !plan(g, talkback.settings.defaults()).cut.contains(300)
+}
+
+test "`talkback listen` hears the mic, the cleaned mic and the finished voice, and keeps its wires" {
+    let more = "{\"id\": 200, \"type\": \"PipeWire:Interface:Node\", \"info\": {\"props\": {\"node.name\": \"talkback.listen\"}}},"
+    for i in 0..3 {
+        more.push("{\"id\": ${210 + i}, \"type\": \"PipeWire:Interface:Port\", \"info\": {\"direction\": \"input\", \"props\": {\"format.dsp\": \"32 bit float mono audio\", \"node.id\": 200, \"port.id\": $i}}},")
+    }
+    let s = talkback.settings.defaults()
+    let p = listen(bleed_desk(more)?, s)
+    assert p.add == [(12u64, 210u64), (72u64, 211u64), (71u64, 212u64)]
+    more.push(talkback.graph.link(300, 7, 72, 200, 211))
+    more.push(talkback.graph.link(301, 7, 71, 200, 212))
+    let g = bleed_desk(more)?
+    assert !plan(g, s).cut.contains(300) && !plan(g, s).cut.contains(301)
+}

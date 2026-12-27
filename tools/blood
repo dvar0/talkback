@@ -1,0 +1,5 @@
+#!/bin/sh
+# The Blood compiler this project is pinned to, set up to build the window.
+here="$(cd "$(dirname "$0")" && pwd)"
+export BLOOD_CC="$here/wgpu-clang"
+exec "$HOME/.local/blood/blood" "$@"

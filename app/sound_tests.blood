@@ -1,0 +1,82 @@
+namespace talkback.sound
+
+priv fn steady(level: f32, n: u64) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for _ in 0..n { v.push(level) }
+    v
+}
+
+priv fn only(st: talkback.settings.Step) -> talkback.settings.Settings {
+    let s = talkback.demo.settings()
+    for x in talkback.settings.STEPS { talkback.settings.set_on(mut s, x, x == st) }
+    s
+}
+
+priv fn near(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) < by }
+
+test "boost adds its decibels" {
+    let t = trace(steady(-40.0, 10), only(.Gain), .Gain, 0.0)
+    assert t.before[9] == -40.0
+    assert t.after[9] == -28.0
+}
+
+test "the gate silences quiet parts and leaves speech alone" {
+    let s = only(.Gate)
+    let loud = trace(steady(-30.0, 200), s, .Gate, 0.0)
+    let soft = trace(steady(-60.0, 200), s, .Gate, 0.0)
+    assert near(loud.after[199], -30.0, 0.1)
+    assert near(soft.after[199], -84.0, 0.1)
+}
+
+test "the gate stays open for a while after a word" {
+    let v = steady(-30.0, 100)
+    for _ in 0..200 { v.push(-60.0) }
+    let t = trace(v, only(.Gate), .Gate, 0.0)
+    // 100 ms later it is still open, half a second later it has closed.
+    assert near(t.after[119], -60.0, 0.1)
+    assert t.after[195] < -80.0
+}
+
+test "4 to 1 turns 12 dB over the line into 3" {
+    let t = trace(steady(-8.0, 400), only(.Comp), .Comp, 0.0)
+    assert near(t.after[399], -17.0, 0.1)
+}
+
+test "nothing gets past the limit" {
+    let t = trace(steady(4.0, 50), only(.Limit), .Limit, 0.0)
+    for x in t.after { assert x <= -2.99 }
+}
+
+test "a bell reaches its amount at its center and fades out" {
+    let b = talkback.settings.Band { shape: .Bell, freq: 1000.0, db: 6.0, width: 1.0 }
+    assert near(band_db(b, 1000.0), 6.0, 0.01)
+    assert near(band_db(b, 60.0), 0.0, 0.1)
+}
+
+test "a low cut is 3 dB down at its frequency" {
+    let b = talkback.settings.Band { shape: .LowCut, freq: 80.0 }
+    assert near(band_db(b, 80.0), -3.0, 0.1)
+    assert band_db(b, 25.0) < -18.0
+    assert near(band_db(b, 2000.0), 0.0, 0.1)
+}
+
+test "shelves lift one side only" {
+    let hi = talkback.settings.Band { shape: .HighShelf, freq: 4000.0, db: 5.0 }
+    let lo = talkback.settings.Band { shape: .LowShelf, freq: 200.0, db: -5.0 }
+    assert near(band_db(hi, 18000.0), 5.0, 0.2)
+    assert near(band_db(hi, 100.0), 0.0, 0.1)
+    assert near(band_db(lo, 25.0), -5.0, 0.2)
+    assert near(band_db(lo, 8000.0), 0.0, 0.1)
+}
+
+test "a tone shows up where it belongs" {
+    let wave: Vec<f32> = []
+    for i in 0..2048u64 { wave.push(0.5 * std.f32.sin(std.f32.TAU * 1000.0 * i.to_f32() / RATE)) }
+    let bars: Vec<f32> = []
+    spectrum(wave, mut bars)
+    let best: u64 = 0
+    for i in 0..BARS { if bars[i] > bars[best] { best = i } }
+    let f = bar_freq(best.to_f32())
+    assert f > 900.0 && f < 1100.0
+    assert near(bars[best], -6.0, 3.0)
+}

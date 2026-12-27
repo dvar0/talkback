@@ -1,0 +1,4 @@
+#!/bin/sh
+# Blood's Linux window host needs wgpu-native; point the C compiler at the copy in ~/.local.
+prefix="$HOME/.local/wgpu-native"
+exec clang -DUI_LINUX_HAS_WGPU=1 -isystem "$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"

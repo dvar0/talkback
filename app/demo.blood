@@ -1,0 +1,61 @@
+/// A made-up voice and made-up apps, for working on the looks without a mic.
+namespace talkback.demo
+
+/// Every step on except Noise.
+pub fn settings() -> talkback.settings.Settings {
+    let s = talkback.settings.defaults()
+    for st in talkback.settings.STEPS { talkback.settings.set_on(mut s, st, !(st is .Noise)) }
+    s
+}
+
+priv fn rnd(i: f32, s: f32) -> f32 { std.f32.fract(std.f32.fract(std.f32.sin(i * 12.71 + s * 31.17) * 4375.85) + 1.0) }
+
+priv fn drift(x: f32, s: f32) -> f32 {
+    let i = std.f32.floor(x)
+    let f = x - i
+    let u = f * f * (3.0 - 2.0 * f)
+    rnd(i, s) * (1.0 - u) + rnd(i + 1.0, s) * u
+}
+
+/// 1 while a phrase is being spoken, 0 between phrases.
+priv fn speaking(t: f32) -> f32 {
+    let a = std.f32.clamp((drift(t * 0.75, 1.0) - 0.27) * 7.0, 0.0, 1.0)
+    a * a * (3.0 - 2.0 * a)
+}
+
+/// The loudness of the made-up voice at reading `i`, before any gain.
+pub fn level(i: u64) -> f32 {
+    let t = (i % 200000).to_f32() * talkback.sound.HOP_S + 4.0
+    let word = 0.25 + 0.75 * drift(t * 2.1, 2.0)
+    let beat = 0.7 + 0.4 * drift(t * 5.0, 3.0)
+    -62.0 + 3.0 * drift(t * 5.0, 4.0) + speaking(t) * (20.0 + 24.0 * word * beat)
+}
+
+/// The same voice with music from the speakers in it.
+pub fn heard(i: u64) -> (f32, f32) {
+    let t = (i % 200000).to_f32() * talkback.sound.HOP_S
+    let v = level(i)
+    let music = -38.0 + 7.0 * drift(t * 3.7, 6.0) + 3.0 * drift(t * 9.0, 7.0)
+    (std.f32.max(v, music), v)
+}
+
+priv fn hump(o: f32, at: f32, w: f32) -> f32 { std.f32.exp(-(o - at) * (o - at) / w) }
+
+pub fn bars() -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0..talkback.sound.BARS {
+        let o = std.f32.log2(talkback.sound.bar_freq(i.to_f32()) / 20.0)
+        out.push(-84.0 + 46.0 * (hump(o, 3.3, 3.0) + 0.6 * hump(o, 5.4, 3.0) + 0.5 * hump(o, 7.8, 2.6)))
+    }
+    out
+}
+
+pub fn rows() -> Vec<talkback.window.Row> {
+    [
+        talkback.window.Row { name: talkback.settings.MY_MIC, note: "Discord is using it", volume: 0.8, level: 0.4 },
+        talkback.window.Row { name: "FL Studio", names: ["FL Studio"], can_turn: false, note: "set its volume inside it", level: 0.6 },
+        talkback.window.Row { name: "Zen", names: ["zen"], volume: 0.62, level: 0.55 },
+        talkback.window.Row { name: "Discord", names: ["discord", "vesktop"], note: "kept out, no echo", volume: 0.74, level: 0.3, kept_out: true },
+        talkback.window.Row { name: "YARG", names: ["YARG"], note: "not running", running: false },
+    ]
+}

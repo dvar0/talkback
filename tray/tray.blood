@@ -1,0 +1,35 @@
+/// A tray icon with a small menu.
+namespace tray
+
+pub extern service Bus {
+    /// 0 when the icon is up, negative without a desktop bus.
+    priv fn open() -> i32 = "talkback_tray_open"
+    /// Colors as 0xRRGGBB. `scenes` is one name per line.
+    priv fn show(ink: u32, hearing: u32, scene: u32, scenes: [u8]) = "talkback_tray_show"
+    priv fn wait(ms: u32) -> i32 = "talkback_tray_wait"
+}
+
+pub enum Click { Nothing, Open, HearMyself, Quit, Scene(u64), Gone }
+
+pub fn open() -> bool needs { Bus } { Bus.open() >= 0 }
+
+/// What the icon and its menu look like from now on.
+pub fn show(ink: u32, hearing: bool, scene: u64, scenes: Vec<str>) needs { Bus } {
+    let all = ""
+    for s in scenes { all.push(s); all.push("\n") }
+    let bytes = std.bytes.of_str(all)
+    Bus.show(ink, if hearing { 1 } else { 0 }, scene.to_u32(), bytes.view_of())
+}
+
+/// Waits up to `ms` for a click.
+pub fn wait(ms: u32) -> Click needs { Bus } {
+    let e = Bus.wait(ms)
+    if e < 0 { return .Gone }
+    match e {
+        0 => .Nothing
+        1 => .Open
+        2 => .HearMyself
+        3 => .Quit
+        _ => .Scene((e - 100).to_u64())
+    }
+}

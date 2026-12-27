@@ -1,0 +1,58 @@
+namespace talkback.chain
+
+fn of(c: Vec<(str, f32)>, name: str) -> f32 {
+    for x in c { if x.0 == name { return x.1 } }
+    -999.0
+}
+
+test "numbers are plain decimals" {
+    assert decimal(0.0) == "0.000000"
+    assert decimal(-4.0) == "-4.000000"
+    assert decimal(0.0316228) == "0.031623"
+    assert decimal(12000.5) == "12000.500000"
+}
+
+test "settings become the numbers the effects want" {
+    let c = controls(talkback.demo.settings(), Parts {})
+    assert std.f32.abs(of(c, "gain:Mult") - 3.981) < 0.01
+    assert std.f32.abs(of(c, "comp:al") - 0.1) < 0.001
+    assert of(c, "cut:Freq") == 80.0
+    assert of(c, "bell0:Gain") == -4.0
+    assert of(c, "bell1:Freq") == 3600.0
+    assert of(c, "bell5:Gain") == 0.0
+    assert of(c, "limit:boost") == 0.0
+    assert of(c, "limit:alr") == 0.0
+}
+
+test "turning a step off changes numbers, not the chain" {
+    let s = talkback.demo.settings()
+    let was = controls(s, Parts {})
+    s.eq.on = false
+    s.gate.on = false
+    let now = controls(s, Parts {})
+    assert now.len() == was.len()
+    assert of(now, "cut:Freq") == 0.0
+    assert of(now, "bell0:Gain") == 0.0
+    assert of(now, "gate:enabled") == 0.0
+}
+
+test "only what changed is sent" {
+    let s = talkback.demo.settings()
+    let was = controls(s, Parts {})
+    assert changes(was, controls(s, Parts {})) == ""
+    s.comp.strength = 6.0
+    assert changes(was, controls(s, Parts {})) == "{ params = [ \"comp:cr\" 6.000000 ] }"
+}
+
+test "bleed removal comes first, and is left out when its plugin is missing" {
+    let s = talkback.settings.defaults()
+    let with = config(s, Parts { bleed: "/x/talkback-bleed.so" })
+    assert with.contains("output = \"bleed:Out\" input = \"gain:In\"")
+    assert with.contains("inputs = [ \"bleed:Mic\" \"bleed:Left\" \"bleed:Right\" ]")
+    assert with.contains("audio.position = [ MONO FL FR ]")
+    // An outside port may not also feed an effect, or PipeWire refuses the whole chain.
+    assert with.contains("outputs = [ \"limit:out\" \"clean:Out\" ]")
+    assert !config(s, Parts {}).contains("bleed")
+    s.bleed.on = false
+    assert of(controls(s, Parts { bleed: "/x" }), "bleed:On") == 0.0
+}

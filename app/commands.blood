@@ -1,0 +1,167 @@
+/// The commands that touch files, services or running programs. The rest is in cli.blood.
+namespace talkback.commands
+
+fn say(text: str) needs { std.sys.Stdio } {
+    // Nobody is reading any more: nothing to be done about it.
+    try { std.sys.Stdio.write_out(if text.ends_with("\n") { text } else { "$text\n" })? } catch { std.sys.IoError { .. } => {} }
+}
+
+fn sorry(why: str) -> u8 needs { std.sys.Stdio } { std.sys.Stdio.eprintln("talkback: $why"); 1 }
+
+/// Saves a change made from the command line, so the window can show it and take it back.
+fn commit(p: talkback.store.Places, was: talkback.settings.Settings, mut now: talkback.settings.Settings, note: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    now.note = note.clone()
+    try {
+        talkback.store.save(p, p.before, was)?
+        talkback.store.save(p, p.settings, now)?
+        say(note)
+        0
+    } catch { std.sys.IoError { path, .. } => sorry("could not write $path") }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let p = talkback.store.places()
+    let first = args[0]
+    if first == "engine" { return talkback.engine.run() }
+    let there = std.sys.Fs.exists(p.settings) ?? false
+    let s = talkback.settings.defaults()
+    if there {
+        if talkback.store.load(p.settings) is .Some(l) { s = l.clone() } else {
+            return sorry("${p.settings} is not readable; fix it, or delete it to start over")
+        }
+    }
+    let was = s.clone()
+    let edited = try { talkback.cli.edit(mut s, args)? } catch { talkback.cli.Wrong { why } => return sorry(why) }
+    if edited is .Some(note) { return commit(p, was, mut s, note) }
+    match first {
+        "help" | "--help" | "-h" => { say(talkback.cli.HELP); 0 }
+        "keys" => { say(talkback.cli.keys(s)); 0 }
+        "eq" => { say(talkback.cli.eq_list(s)); 0 }
+        "on" => if talkback.engine.start() { say("On. Pick \"Talkback\" as the microphone in Discord."); 0 } else { sorry("could not start the service") }
+        "off" => if talkback.engine.stop() { say("Off"); 0 } else { say("It was not on"); 0 }
+        "undo" => if talkback.store.load(p.before) is .Some(old) { commit(p, was, mut old.clone(), "Undone") } else { sorry("there is nothing to undo") }
+        "status" => status(s, args.len() > 1 && args[1] == "--json")
+        "volume" => volume(args)
+        "listen" => listen(s, args)
+        "preset" => preset(p, was, args)
+        _ => sorry("there is no command '$first'; try 'talkback help'")
+    }
+}
+
+/// A program and everything it plays, as one line in the Mix.
+@derive(std.Json)
+pub struct App { name: str, volume: f32, can_turn: bool, i_hear: bool, they_hear: bool, names: Vec<str> }
+
+@derive(std.Json)
+struct Status { on: bool, apps: Vec<App>, settings: talkback.settings.Settings }
+
+pub fn apps(g: talkback.graph.Graph, s: talkback.settings.Settings) -> Vec<App> {
+    let out: Vec<App> = []
+    for n in g.nodes {
+        if !talkback.graph.is_app(g, n) { continue }
+        let known = false
+        for a in out { if a.name == n.app { known = true } }
+        if known { continue }
+        let r = talkback.settings.route_of(s, n.app)
+        out.push(App { name: n.app.clone(), volume: n.volume, can_turn: !n.jack, i_hear: r.me, they_hear: r.them && !talkback.wires.kept_out(n.app), names: n.names.clone() })
+    }
+    out
+}
+
+fn status(s: talkback.settings.Settings, json: bool) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let g = talkback.engine.glance()
+    let on = talkback.graph.find(g, talkback.chain.VOICE) is .Some(_)
+    let list = apps(g, s)
+    if json {
+        say(talkback.settings.pretty(std.json.encode(Status { on, apps: move list, settings: s.clone() })))
+        return 0
+    }
+    say("${if on { "On" } else { "Off (start it with 'talkback on')" }}. Scene: ${s.scene}\n\n${talkback.cli.steps(s)}")
+    let me = if s.hear_myself { "you hear yourself" } else { "you don't hear yourself" }
+    let them = if s.they_hear_me { "they hear you" } else { "they don't hear you" }
+    say("\nMy mic: $me, $them")
+    for a in list {
+        let v = if a.can_turn { "${(a.volume * 100.0 + 0.5).to_u64()}%, " } else { "" }
+        say("${a.name}: $v${if a.i_hear { "you hear it" } else { "you don't hear it" }}, ${if a.they_hear { "they hear it" } else { "they don't" }}")
+    }
+    0
+}
+
+/// Hears you talk and says what it measured. Changes nothing.
+fn listen(s: talkback.settings.Settings, args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let json = false
+    let seconds: u64 = 20
+    for i in 1..args.len() {
+        if args[i] == "--json" { json = true } else { seconds = std.num.parse_u64(args[i]) ?? 0 }
+    }
+    if seconds < 5 || seconds > 120 { return sorry("say 'talkback listen 30'; it goes from 5 to 120 seconds") }
+    try {
+        let r = talkback.listen.run(s, seconds)?
+        say(if json { talkback.settings.pretty(std.json.encode(r)) } else { talkback.measure.text(r) })
+        0
+    } catch {
+        talkback.listen.Trouble { why } => sorry(why)
+        std.sys.IoError { path, .. } => sorry("could not run $path")
+    }
+}
+
+/// Sets the volume of every sound a program plays.
+pub fn turn(ids: Vec<u64>, volume: f32) needs { std.sys.Process } {
+    for id in ids { let _ = talkback.engine.quietly("wpctl", ["set-volume", "$id", talkback.chain.decimal(volume)]) }
+}
+
+pub fn ids_of(g: talkback.graph.Graph, app: str) -> Vec<u64> {
+    let ids: Vec<u64> = []
+    for n in g.nodes {
+        let mine = if app == talkback.settings.MY_MIC { n.name == talkback.chain.VOICE } else { talkback.graph.is_app(g, n) && !n.jack && talkback.cli.lower(n.app) == talkback.cli.lower(app) }
+        if mine { ids.push(n.id) }
+    }
+    ids
+}
+
+fn volume(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let n = args.len()
+    let v = if n < 3 { -1.0f64 } else { std.num.parse_f64(std.text.replace(args[n - 1], "%", "")) ?? -1.0 }
+    if v < 0.0 || v > 100.0 { return sorry("say 'talkback volume Zen 60'; it goes from 0 to 100") }
+    let app = talkback.cli.join(args, 1, n - 1)
+    let ids = ids_of(talkback.engine.glance(), app)
+    if ids.len() == 0 { return sorry("$app is not playing anything") }
+    turn(ids, (v / 100.0).to_f32())
+    say("$app is at ${v.to_u64()}%")
+    0
+}
+
+/// Presets keep how your voice sounds. Who hears what, and which microphone, stay as they are.
+fn preset(p: talkback.store.Places, was: talkback.settings.Settings, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dir = "${p.dir}/presets"
+    if args.len() == 1 {
+        let none = true
+        let list = std.sys.Fs.list(dir) ?? []
+        for e in list { if e.name.ends_with(".json") { say(e.name[0..e.name.len() - 5].clone()); none = false } }
+        if none { say("No presets yet. Save one with 'talkback preset save <name>'") }
+        return 0
+    }
+    let name = talkback.cli.plain(talkback.cli.join(args, 2, args.len()))
+    if name == "" || name.contains("/") || name.starts_with(".") { return sorry("say 'talkback preset ${args[1]} <name>'") }
+    let path = "$dir/$name.json"
+    match args[1] {
+        "save" => try {
+            std.sys.Fs.make_dir_all(dir)?
+            talkback.store.save(p, path, was)?
+            say("Saved $name")
+            0
+        } catch { std.sys.IoError { .. } => sorry("could not write $path") }
+        "load" => if talkback.store.load(path) is .Some(l) {
+            let now = was.clone()
+            now.gain = l.gain
+            now.noise = l.noise
+            now.gate = l.gate
+            now.eq = l.eq.clone()
+            now.comp = l.comp
+            now.limit = l.limit
+            commit(p, was, mut now, "Preset $name")
+        } else { sorry("there is no preset called $name") }
+        "remove" => try { std.sys.Fs.remove(path)?; say("Removed $name"); 0 } catch { std.sys.IoError { .. } => sorry("there is no preset called $name") }
+        _ => sorry("'talkback preset' can save, load and remove")
+    }
+}

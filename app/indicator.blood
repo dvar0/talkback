@@ -1,0 +1,72 @@
+/// The icon in the desktop bar. It is there exactly as long as the virtual mic: the engine starts it,
+/// and both go away together.
+namespace talkback.indicator
+
+/// The window takes this file as a request to close.
+pub fn close_file(p: talkback.store.Places) -> str { "${p.engine_dir}/close" }
+
+pub fn run() -> u8 needs { tray.Bus, std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let p = talkback.store.places()
+    if !tray.open() { return 1 }
+    let me = talkback.engine.me()
+    let seen: (u64, u64) = (1, 1)
+    let s = talkback.settings.defaults()
+    let names: Vec<str> = []
+    for sc in talkback.settings.scenes() { names.push(sc.name.clone()) }
+    loop {
+        let now = (talkback.store.stamp(p.settings), talkback.store.stamp(p.colors))
+        if now != seen {
+            seen = now
+            s = talkback.store.load(p.settings) ?? s
+            let theme = talkback.theme.from_scheme(std.sys.Fs.read_text(p.colors) ?? "") ?? talkback.theme.fallback()
+            let at: u64 = 999
+            for i in 0..names.len() { if names[i] == s.scene { at = i } }
+            tray.show(talkback.theme.hex(theme.ink), s.hear_myself, at, names)
+        }
+        match tray.wait(500u32) {
+            .Nothing => {}
+            .Open => show_window(me)
+            // The command line already knows how to change settings, and leaves an Undo in the window.
+            .HearMyself => { let _ = talkback.engine.quietly(me, ["hear", "myself", if s.hear_myself { "off" } else { "on" }]) }
+            .Scene(i) => if i < names.len() { let _ = talkback.engine.quietly(me, ["scene", names[i].clone()]) }
+            .Quit => {
+                std.sys.write_text(close_file(p), "") ?? ()
+                // Stops this program too.
+                let _ = talkback.engine.stop()
+            }
+            .Gone => return 1
+        }
+    }
+    0
+}
+
+/// Brings the window forward, or opens it.
+fn show_window(me: str) needs { std.sys.Env, std.sys.Process } {
+    if std.sys.Env.var_non_empty("HYPRLAND_INSTANCE_SIGNATURE") is .Some(_) {
+        let c = std.sys.command("hyprctl")
+        std.sys.arg(mut c, "-j")
+        std.sys.arg(mut c, "clients")
+        let list = try { std.sys.Process.run(c)?.stdout } catch { std.sys.IoError { .. } => "", std.sys.Nonzero { .. } => "" }
+        if window_in(list) is .Some(at) {
+            if talkback.engine.quietly("hyprctl", ["dispatch", "hl.dsp.focus({ window = \"address:$at\" })"]) { return }
+        }
+    }
+    // On its own, so it does not close when the virtual mic stops.
+    let args: Vec<str> = ["--user", "--collect", "--quiet", "--description=Talkback window"]
+    if std.sys.Env.var_non_empty("XDG_CONFIG_HOME") is .Some(d) { args.push("--setenv=XDG_CONFIG_HOME=$d") }
+    args.push(me.clone())
+    let _ = talkback.engine.quietly("systemd-run", args)
+}
+
+/// The address of our window in Hyprland's list.
+pub fn window_in(json: str) -> Option<str> {
+    let doc = std.json.Doc.parse_bytes(std.bytes.of_str(json).view_of()) ?? return .None
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(w) {
+        let class = if w.get("class") is .Some(c) { c.as_str() ?? "" } else { "" }
+        let title = if w.get("title") is .Some(t) { t.as_str() ?? "" } else { "" }
+        if class == "talkback" && title == "Talkback" { if w.get("address") is .Some(a) { return a.as_str() } }
+    }
+    .None
+}

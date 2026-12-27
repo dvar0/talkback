@@ -1,0 +1,26 @@
+namespace talkback.icons
+
+fn shelf() -> Vec<Launcher> {
+    let out: Vec<Launcher> = []
+    for x in [
+        ("zen", "[Desktop Entry]\nName=Zen Browser\nExec=/opt/zen-browser-bin/zen-bin %u\nIcon=zen-browser\nStartupWMClass=zen\n[Desktop Action new]\nName=New window\nIcon=wrong\n"),
+        ("Some Game", "[Desktop Entry]\nName=Some Game\nExec=steam steam://rungameid/1\nIcon=steam_icon_1\n"),
+        ("steam", "[Desktop Entry]\nName=Steam\nExec=/usr/bin/steam %U\nIcon=steam\n"),
+        ("fl-studio-2026", "[Desktop Entry]\nExec=env FL_VERSION=2026 /home/x/fl-studio %f\nName=FL Studio 2026 (test)\nIcon=FL64.0\nStartupWMClass=fl64.exe\n"),
+        ("dev.vencord.Vesktop", "[Desktop Entry]\nName=Vesktop\nExec=/usr/bin/flatpak run dev.vencord.Vesktop\nIcon=dev.vencord.Vesktop\n"),
+        ("yarg-stable", "[Desktop Entry]\nExec=/home/x/yarg stable\nIcon=yarc-launcher\nName=YARG (Stable)\n"),
+    ] { if launcher(x.0, x.1) is .Some(l) { out.push(move l) } }
+    out
+}
+
+test "programs find their own icon" {
+    let s = shelf()
+    assert best(s, ["zen-bin", "Zen"]) == .Some("zen-browser")
+    assert best(s, ["steam"]) == .Some("steam")
+    assert best(s, ["wine64-preloader", "FL64"]) == .Some("FL64.0")
+    // Not running, so only the name we call it is known.
+    assert best(s, ["FL Studio"]) == .Some("FL64.0")
+    assert best(s, ["YARG"]) == .Some("yarc-launcher")
+    assert best(s, ["discord", "vesktop"]) == .Some("dev.vencord.Vesktop")
+    assert best(s, ["nobody", ""]) is .None
+}

@@ -1,0 +1,56 @@
+namespace talkback.settings
+
+test "a saved file loads back the same" {
+    let s = defaults()
+    set_route(mut s, "Zen", true, true)
+    assert from_text(to_text(s))? == s
+}
+
+test "missing settings fall back to their defaults" {
+    let s = from_text("{\"gain\": {\"on\": true, \"boost\": 6}}")?
+    assert s.gain.boost == 6.0
+    assert s.gate == Gate {}
+}
+
+test "numbers from a hand-edited file stay in range" {
+    let s = from_text("{\"gain\": {\"on\": true, \"boost\": 900}}")?
+    assert s.gain.boost == 30.0
+}
+
+test "values read like speech" {
+    assert say(.SignedDb, 12.0) == "+12 dB"
+    assert say(.SignedDb, -3.5) == "-3.5 dB"
+    assert say(.Hz, 3600.0) == "3.6 kHz"
+    assert say(.Hz, 300.0) == "300 Hz"
+    assert say(.Ratio, 4.0) == "4 : 1"
+}
+
+test "sliders go there and back" {
+    for st in STEPS {
+        for k in knobs(st) {
+            let sp = spec(k)
+            let mid = from_ratio(sp, 0.37)
+            assert std.f32.abs(to_ratio(sp, mid) - 0.37) < 0.001
+            assert std.f32.abs(from_ratio(sp, 1.0) - sp.hi) < std.f32.abs(sp.hi) * 0.001 + 0.001
+        }
+    }
+}
+
+test "freestyle sends the beat and not the raw mic" {
+    let s = defaults()
+    assert use_scene(mut s, "Freestyle")
+    assert route_of(s, "FL Studio").them
+    assert route_of(s, "Zen").them
+    assert !route_of(s, MY_MIC).them
+    assert !route_of(s, "Discord").them
+    assert use_scene(mut s, "Just talking")
+    assert !route_of(s, "FL Studio").them
+    assert route_of(s, MY_MIC).them
+    assert !use_scene(mut s, "nope")
+}
+
+test "a first start takes out the speakers, adds gain and a limit" {
+    let s = defaults()
+    for st in STEPS { assert is_on(s, st) == (st is .Bleed || st is .Gain || st is .Limit) }
+    assert s.gain.boost == 12.0
+}

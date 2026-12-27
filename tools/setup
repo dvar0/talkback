@@ -1,0 +1,26 @@
+#!/bin/sh
+# Fetches the window toolkit that matches the pinned Blood version into pkg/.
+#
+# Why a copy: a fetched Blood package may only read C headers from system folders, and our
+# wgpu-native lives in ~/.local. Packages inside the workspace may use tools/wgpu-clang.
+# Usage: tools/setup [path to a Blood checkout at v0.0.25]
+set -eu
+cd "$(dirname "$0")/.."
+tag=v0.0.25
+src="${1:-}"
+if [ -z "$src" ]; then
+    src="$(mktemp -d)"
+    trap 'rm -rf "$src"' EXIT
+    git clone --quiet --depth 1 --branch "$tag" https://github.com/anomalyco/blood.git "$src"
+fi
+rm -rf pkg
+for p in abi color gpu motion ui ui/app ui/authority ui/doc ui/handoff ui/render_plan ui/tokens; do
+    mkdir -p "pkg/$p"
+    (cd "$src/pkg/$p" && tar cf - \
+        --exclude='*_tests.blood' --exclude='*_test.c' --exclude=./examples --exclude=./mac/*.m \
+        --exclude=./win --exclude=./web --exclude=./android --exclude=./ios --exclude=./terminal \
+        --exclude=./inbox --exclude=./desktop --exclude=./export_tests .) | tar xf - -C "pkg/$p"
+    sed -i -e '/test_deps:/d' -e '/Batch {.*marks: \[.Test/d' "pkg/$p/package.blood"
+done
+cp "$src/LICENSE" pkg/LICENSE
+echo "pkg/ is ready ($(du -sh pkg | cut -f1))"

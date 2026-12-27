@@ -1,0 +1,179 @@
+/// Clicks and drags on the real layout, without a screen.
+namespace talkback.window
+
+priv const W: f32 = 780.0
+priv const H: f32 = 518.0
+/// Height of the picture in that window.
+priv const PIC: f32 = 306.0
+
+struct Hand { a: App, scene: ui.Scene<Msg>, shell: ui.FakeShell = ui.FakeShell {} }
+
+fn hand() -> Hand {
+    let a = new_app(talkback.demo.settings(), talkback.theme.fallback())
+    a.live = true
+    a.rows = talkback.demo.rows()
+    let h = Hand { a, scene: ui.Scene.open<Msg>(2048, W, H) }
+    h.scene.prefer(ui.MotionPref.Instant)
+    show(mut h)
+    h
+}
+
+fn show(mut h: Hand) { let _ = h.scene.step_with(h.a, mut h.shell, ui.OutlineText {}, { a, mut v => draw(a, mut v) }) }
+
+fn send(mut h: Hand, ev: ui.Input) {
+    h.scene.input_with(mut h.a, ev, { a, mut v => draw(a, mut v) }, { mut a, move msg, move c => act(mut a, move msg); c })
+    show(mut h)
+}
+
+/// Where a part of the window is, by the path of its keys.
+fn spot(h: Hand, path: str) -> ui.Rect {
+    let id = ui.key("root")
+    for part in path.split("/") { id = id.child(part) }
+    h.scene.rect_of(id) ?? ui.Rect.zero()
+}
+
+/// Presses at one point of a part, moves to another and lets go. Points are 0 to 1 across the part.
+fn drag(mut h: Hand, path: str, from: (f32, f32), to: (f32, f32)) {
+    let r = spot(h, path)
+    assert r.w > 0.0
+    send(mut h, .Down { x: r.x + r.w * from.0, y: r.y + r.h * from.1 })
+    send(mut h, .Move { x: r.x + r.w * to.0, y: r.y + r.h * to.1 })
+    send(mut h, .Up { x: r.x + r.w * to.0, y: r.y + r.h * to.1 })
+}
+
+fn click(mut h: Hand, path: str) { drag(mut h, path, (0.5, 0.5), (0.5, 0.5)) }
+
+test "every slider on every step follows the mouse to both ends" {
+    let h = hand()
+    for st in talkback.settings.STEPS {
+        click(mut h, "page/steps/${talkback.settings.step_name(st)}")
+        assert h.a.step == st
+        for k in talkback.settings.knobs(st) {
+            let sp = talkback.settings.spec(k)
+            drag(mut h, "page/sliders/${sp.key}/drag", (0.5, 0.5), (1.0, 0.5))
+            assert talkback.settings.read(h.a.s, k, h.a.dot) == sp.hi
+            drag(mut h, "page/sliders/${sp.key}/drag", (0.5, 0.5), (0.0, 0.5))
+            assert std.f32.abs(talkback.settings.read(h.a.s, k, h.a.dot) - sp.lo) < 0.06
+        }
+    }
+    assert h.a.dirty
+}
+
+test "arrow keys always move a slider" {
+    let a = new_app(talkback.demo.settings(), talkback.theme.fallback())
+    for st in talkback.settings.STEPS {
+        for k in talkback.settings.knobs(st) {
+            let sp = talkback.settings.spec(k)
+            for tenth in 1..10 {
+                act(mut a, .Turn { knob: k, ratio: tenth.to_f32() / 10.0 })
+                let was = talkback.settings.read(a.s, k, a.dot)
+                act(mut a, .Turn { knob: k, ratio: talkback.settings.to_ratio(sp, was) + nudge_of(sp) })
+                let up = talkback.settings.read(a.s, k, a.dot)
+                assert up > was
+                act(mut a, .Turn { knob: k, ratio: talkback.settings.to_ratio(sp, up) - nudge_of(sp) })
+                assert talkback.settings.read(a.s, k, a.dot) < up
+            }
+        }
+    }
+}
+
+test "the switch turns the open step off and on" {
+    let h = hand()
+    let was = talkback.settings.is_on(h.a.s, .Comp)
+    click(mut h, "page/pic/over/switch/tap")
+    assert talkback.settings.is_on(h.a.s, .Comp) != was
+    click(mut h, "page/pic/over/switch/tap")
+    assert talkback.settings.is_on(h.a.s, .Comp) == was
+}
+
+test "the dotted line follows the mouse" {
+    let h = hand()
+    let at = spot(h, "page/pic")
+    assert std.f32.abs(at.h - PIC) < 1.0
+    let y = y_of(-30.0, PIC) / PIC
+    drag(mut h, "page/pic", (0.3, 0.6), (0.3, y))
+    assert h.a.s.comp.starts_at == -30.0
+    // Moving without holding changes nothing.
+    send(mut h, .Move { x: at.x + 50.0, y: at.y + 100.0 })
+    assert h.a.s.comp.starts_at == -30.0
+}
+
+test "EQ dots drag, appear on double-click and go away on double-click" {
+    let h = hand()
+    click(mut h, "page/steps/EQ")
+    let n = h.a.s.eq.bands.len()
+    let (x, y) = dot_at(h.a, 1, W, PIC)
+    drag(mut h, "page/pic", (x / W, y / PIC), (x_of(1000.0, W) / W, eq_y(6.0, PIC) / PIC))
+    assert h.a.dot == 1
+    assert std.f32.abs(h.a.s.eq.bands[1].freq - 1000.0) < 15.0
+    assert std.f32.abs(talkback.sound.curve_db(h.a.s.eq, h.a.s.eq.bands[1].freq) - 6.0) < 0.2
+
+    let free: (f32, f32) = (x_of(5500.0, W) / W, 0.85)
+    drag(mut h, "page/pic", free, free)
+    assert h.a.s.eq.bands.len() == n
+    drag(mut h, "page/pic", free, free)
+    assert h.a.s.eq.bands.len() == n + 1
+    // The slider row now acts on the new dot.
+    assert h.a.dot == n
+    let (nx, ny) = dot_at(h.a, n, W, PIC)
+    let there = (nx / W, ny / PIC)
+    // A pause, so the next two clicks count as their own double-click.
+    send(mut h, .Tick { now_ns: 2000000000 })
+    drag(mut h, "page/pic", there, there)
+    drag(mut h, "page/pic", there, there)
+    assert h.a.s.eq.bands.len() == n
+}
+
+test "the Mix sends a program both ways and sets its volume" {
+    let h = hand()
+    click(mut h, "page/head/Mix")
+    assert h.a.tab is .Mix
+    let app = h.a.rows[1].name.clone()
+    let was = talkback.settings.route_of(h.a.s, app)
+    click(mut h, "page/rows/$app/them/b/tap")
+    assert talkback.settings.route_of(h.a.s, app).them != was.them
+    click(mut h, "page/rows/$app/me/b/tap")
+    assert talkback.settings.route_of(h.a.s, app).me != was.me
+    for i in 0..h.a.rows.len() {
+        if h.a.rows[i].can_turn && h.a.rows[i].running {
+            drag(mut h, "page/rows/${h.a.rows[i].name}/volume/drag", (0.9, 0.5), (0.5, 0.5))
+            assert std.f32.abs(h.a.rows[i].volume - 0.5) < 0.01
+            assert h.a.turned[h.a.turned.len() - 1].0 == i
+        }
+        if h.a.rows[i].kept_out { assert spot(h, "page/rows/${h.a.rows[i].name}/them/b/tap").w == 0.0 }
+    }
+}
+
+test "scenes, hearing yourself, power and undo" {
+    let h = hand()
+    click(mut h, "page/head/scene")
+    assert h.a.menu
+    click(mut h, "place/menu/Freestyle")
+    assert !h.a.menu && h.a.s.scene == "Freestyle"
+    click(mut h, "page/head/hear")
+    assert h.a.s.hear_myself
+
+    // Clicking beside the menu only closes it.
+    click(mut h, "page/head/scene")
+    let before = h.a.s.clone()
+    send(mut h, .Down { x: 100.0, y: 300.0 })
+    send(mut h, .Up { x: 100.0, y: 300.0 })
+    assert !h.a.menu && h.a.s == before
+
+    click(mut h, "page/head/power")
+    assert h.a.want_power
+    h.a.live = false
+    h.a.want_power = false
+    h.scene.invalidate()
+    show(mut h)
+    click(mut h, "page/head/power")
+    assert h.a.want_power
+
+    h.a.undo = .Some(talkback.demo.settings())
+    h.a.s.note = "Gain: boost +15 dB"
+    h.scene.invalidate()
+    show(mut h)
+    click(mut h, "page/pic/over/undo")
+    assert h.a.s == talkback.demo.settings()
+    assert h.a.undo is .None
+}

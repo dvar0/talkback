@@ -1,0 +1,216 @@
+/// The sound itself: which effects PipeWire runs, in what order, and their exact numbers.
+///
+/// The set of effects never changes while it runs. Turning a step off or adding an EQ dot only
+/// changes numbers, so nothing clicks or drops out. The one exception is noise removal, which
+/// adds a delay of its own and is only built in when it is on. Bleed adds none, so it always is.
+namespace talkback.chain
+
+/// The names of our own parts in PipeWire.
+pub const IN: str = "talkback.in"
+pub const VOICE: str = "talkback.voice"
+pub const MIX: str = "talkback.mix"
+pub const OUT: str = "talkback.out"
+/// A dead end, for programs you don't want to hear.
+pub const QUIET: str = "talkback.quiet"
+
+/// Room for this many bells, one low cut and one of each shelf.
+pub const BELLS: u64 = 6
+
+pub const RNNOISE: str = "/usr/lib/ladspa/librnnoise_ladspa.so"
+
+/// Which effects there are to build with.
+@derive(Eq, Show)
+pub struct Parts {
+    noise: bool = false
+    /// Our own plugin that takes out what the speakers play; empty when it is missing.
+    bleed: str = ""
+}
+
+priv fn flag(on: bool) -> f32 { if on { 1.0 } else { 0.0 } }
+
+/// Every number in the chain, as PipeWire names it.
+pub fn controls(s: talkback.settings.Settings, parts: Parts) -> Vec<(str, f32)> {
+    let c: Vec<(str, f32)> = []
+    if parts.bleed != "" { c.push(("bleed:On", flag(s.bleed.on))) }
+    c.push(("gain:Mult", if s.gain.on { talkback.sound.amp(s.gain.boost) } else { 1.0 }))
+    if parts.noise {
+        c.push(("noise:VAD Threshold (%)", s.noise.strictness))
+        c.push(("noise:VAD Grace Period (ms)", s.noise.hold))
+    }
+    c.push(("gate:enabled", flag(s.gate.on)))
+    c.push(("gate:gt", talkback.sound.amp(s.gate.opens_at)))
+    c.push(("gate:gr", talkback.sound.amp(-s.gate.turns_down)))
+    c.push(("gate:hold", s.gate.stays_open))
+    c.push(("gate:rt", s.gate.fades_out))
+    c.push(("gate:at", 3.0))
+    eq_controls(mut c, s.eq)
+    c.push(("comp:enabled", flag(s.comp.on)))
+    c.push(("comp:al", talkback.sound.amp(s.comp.starts_at)))
+    c.push(("comp:cr", s.comp.strength))
+    c.push(("comp:at", s.comp.reacts_in))
+    c.push(("comp:rt", s.comp.lets_go_in))
+    c.push(("comp:mk", talkback.sound.amp(s.comp.make_up)))
+    c.push(("limit:enabled", flag(s.limit.on)))
+    c.push(("limit:th", talkback.sound.amp(s.limit.never_above)))
+    c.push(("limit:rt", s.limit.lets_go_in))
+    // Its automatic levelling turns loud speech down far below the line.
+    c.push(("limit:alr", 0.0))
+    c.push(("limit:at", 1.0))
+    c.push(("limit:lk", 1.0))
+    // Otherwise it turns everything up to full.
+    c.push(("limit:boost", 0.0))
+    c
+}
+
+priv fn eq_controls(mut c: Vec<(str, f32)>, eq: talkback.settings.Equalizer) {
+    // At 0 Hz a low cut lets everything through; at 0 dB the others do nothing.
+    let cut: f32 = 0.0
+    let low = (100.0f32, 0.0f32)
+    let high = (10000.0f32, 0.0f32)
+    let bell: u64 = 0
+    if eq.on {
+        for b in eq.bands {
+            match b.shape {
+                .LowCut => cut = b.freq
+                .LowShelf => low = (b.freq, b.db)
+                .HighShelf => high = (b.freq, b.db)
+                .Bell => if bell < BELLS {
+                    put_bell(mut c, bell, b.freq, talkback.sound.q_of(b.width), b.db)
+                    bell += 1
+                }
+            }
+        }
+    }
+    for i in bell..BELLS { put_bell(mut c, i, 1000.0, 1.0, 0.0) }
+    c.push(("cut:Freq", cut))
+    c.push(("low:Freq", low.0))
+    c.push(("low:Gain", low.1))
+    c.push(("high:Freq", high.0))
+    c.push(("high:Gain", high.1))
+}
+
+priv fn put_bell(mut c: Vec<(str, f32)>, i: u64, freq: f32, q: f32, db: f32) {
+    c.push(("bell$i:Freq", freq))
+    c.push(("bell$i:Q", q))
+    c.push(("bell$i:Gain", db))
+}
+
+priv const LSP: str = "http://lsp-plug.in/plugins/lv2"
+
+/// The settings file for our own small PipeWire process.
+pub fn config(s: talkback.settings.Settings, parts: Parts) -> str {
+    let nodes: Vec<str> = []
+    // (what goes in, what comes out) for each effect, in order.
+    let path: Vec<(str, str)> = []
+    let all = controls(s, parts)
+    let bleed = parts.bleed != ""
+    if bleed {
+        part(mut nodes, all, "ladspa", "bleed", "plugin = \"${parts.bleed}\" label = bleed")
+        path.push(("bleed:Mic", "bleed:Out"))
+        // PipeWire lets a port feed the next effect or the outside, not both.
+        part(mut nodes, all, "builtin", "clean", "label = copy")
+    }
+    part(mut nodes, all, "builtin", "gain", "label = linear")
+    path.push(("gain:In", "gain:Out"))
+    if parts.noise {
+        part(mut nodes, all, "ladspa", "noise", "plugin = \"$RNNOISE\" label = noise_suppressor_mono")
+        path.push(("noise:Input", "noise:Output"))
+    }
+    part(mut nodes, all, "lv2", "gate", "plugin = \"$LSP/gate_mono\"")
+    path.push(("gate:in", "gate:out"))
+    part(mut nodes, all, "builtin", "cut", "label = bq_highpass")
+    path.push(("cut:In", "cut:Out"))
+    part(mut nodes, all, "builtin", "low", "label = bq_lowshelf")
+    path.push(("low:In", "low:Out"))
+    for i in 0..BELLS {
+        part(mut nodes, all, "builtin", "bell$i", "label = bq_peaking")
+        path.push(("bell$i:In", "bell$i:Out"))
+    }
+    part(mut nodes, all, "builtin", "high", "label = bq_highshelf")
+    path.push(("high:In", "high:Out"))
+    part(mut nodes, all, "lv2", "comp", "plugin = \"$LSP/compressor_mono\"")
+    path.push(("comp:in", "comp:out"))
+    part(mut nodes, all, "lv2", "limit", "plugin = \"$LSP/limiter_mono\"")
+    path.push(("limit:in", "limit:out"))
+
+    let links = ""
+    for i in 1..path.len() { links.push("          { output = \"${path[i - 1].1}\" input = \"${path[i].0}\" }\n") }
+    if bleed { links.push("          { output = \"bleed:Out\" input = \"clean:In\" }\n") }
+    // With bleed removal, what the speakers play comes in next to the mic, and the cleaned mic goes out
+    // next to the finished voice, for the window to show.
+    let ins = if bleed { "\"bleed:Mic\" \"bleed:Left\" \"bleed:Right\"" } else { "\"gain:In\"" }
+    let outs = if bleed { "\"limit:out\" \"clean:Out\"" } else { "\"limit:out\"" }
+    let in_at = if bleed { "MONO FL FR" } else { "MONO" }
+    let out_at = if bleed { "MONO AUX0" } else { "MONO" }
+    let body = ""
+    for n in nodes { body.push(n) }
+    // Never picked as the default, never wired up by anyone but us.
+    let own = "node.autoconnect = false priority.session = 0 priority.driver = 0"
+    "context.properties = { log.level = 1 }
+context.spa-libs = { audio.convert.* = audioconvert/libspa-audioconvert support.* = support/libspa-support }
+context.modules = [
+  { name = libpipewire-module-rt flags = [ ifexists nofail ] }
+  { name = libpipewire-module-protocol-native }
+  { name = libpipewire-module-client-node }
+  { name = libpipewire-module-adapter }
+  { name = libpipewire-module-filter-chain
+    args = {
+      node.description = \"My mic\"
+      filter.graph = {
+        nodes = [
+$body        ]
+        links = [
+$links        ]
+        inputs = [ $ins ]
+        outputs = [ $outs ]
+      }
+      capture.props = { node.name = \"$IN\" audio.position = [ $in_at ] $own }
+      playback.props = { node.name = \"$VOICE\" audio.position = [ $out_at ] $own }
+    }
+  }
+  { name = libpipewire-module-loopback
+    args = {
+      node.description = \"Talkback\"
+      audio.position = [ FL FR ]
+      capture.props = { node.name = \"$MIX\" $own }
+      playback.props = { node.name = \"$OUT\" media.class = \"Audio/Source\" priority.session = 0 priority.driver = 0 }
+    }
+  }
+  { name = libpipewire-module-loopback
+    args = {
+      node.description = \"Quiet\"
+      audio.position = [ FL FR ]
+      capture.props = { node.name = \"$QUIET\" media.class = \"Audio/Sink\" priority.session = 0 priority.driver = 0 }
+      playback.props = { node.name = \"$QUIET.end\" $own }
+    }
+  }
+]
+"
+}
+
+priv fn part(mut nodes: Vec<str>, all: Vec<(str, f32)>, kind: str, name: str, what: str) {
+    let mine = ""
+    for c in all {
+        if c.0.starts_with("$name:") { mine.push(" \"${c.0[name.len() + 1..c.0.len()]}\" = ${decimal(c.1)}") }
+    }
+    nodes.push("          { type = $kind name = $name $what control = {$mine } }\n")
+}
+
+/// The numbers that differ between two sets, ready for `pw-cli`. Empty when nothing changed.
+pub fn changes(was: Vec<(str, f32)>, now: Vec<(str, f32)>) -> str {
+    let out = ""
+    for i in 0..now.len() {
+        if i >= was.len() || was[i].0 != now[i].0 || was[i].1 != now[i].1 { out.push(" \"${now[i].0}\" ${decimal(now[i].1)}") }
+    }
+    if out == "" { "" } else { "{ params = [$out ] }" }
+}
+
+/// Plain decimals with six places; PipeWire does not read exponents.
+pub fn decimal(v: f32) -> str {
+    let neg = v < 0.0
+    let n = std.f64.round((if neg { -v } else { v }).to_f64() * 1000000.0).to_u64()
+    let part = "${n % 1000000}"
+    let zeros = "000000"
+    let sign = if neg && n > 0 { "-" } else { "" }
+    "$sign${n / 1000000}.${zeros[0..6 - part.len()]}$part"
+}

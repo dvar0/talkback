@@ -1,0 +1,89 @@
+/// The app's colors, taken from whatever theme the desktop is wearing right now.
+namespace talkback.theme
+
+@derive(Copy, Eq)
+pub struct Theme {
+    dark: bool
+    /// The window.
+    bg: ui.Color
+    /// Behind the picture.
+    pic: ui.Color
+    /// Your voice as other people hear it.
+    fill: ui.Color
+    /// What a step takes away, and how far a slider is turned.
+    deep: ui.Color
+    ink: ui.Color
+    soft: ui.Color
+    /// Outlines and slider knobs.
+    line: ui.Color
+    /// The empty part of a slider, and quiet buttons.
+    track: ui.Color
+}
+
+pub fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn hex(c: ui.Color) -> u32 {
+    ui.linear_to_srgb_u8(c.r).to_u32() * 65536 + ui.linear_to_srgb_u8(c.g).to_u32() * 256 + ui.linear_to_srgb_u8(c.b).to_u32()
+}
+
+priv const ACCENT: u32 = 0xc9a5d6u32
+
+/// Used until a desktop theme is found.
+pub fn fallback() -> Theme {
+    from_roles(true, rgb(0x1f1b22u32), rgb(0xe9e0ecu32), rgb(0xc3b8c8u32), rgb(ACCENT))
+}
+
+priv fn tint(surface: ui.Color, accent: ui.Color, t: f32) -> ui.Color { ui.Color.mix_srgb(surface, accent, t) }
+
+/// Everything comes from four desktop colors, so any theme gives one calm hue.
+pub fn from_roles(dark: bool, surface: ui.Color, ink: ui.Color, soft: ui.Color, accent: ui.Color) -> Theme {
+    Theme {
+        dark
+        bg: surface
+        pic: tint(surface, accent, if dark { 0.10 } else { 0.13 })
+        fill: tint(surface, accent, if dark { 0.46 } else { 0.50 })
+        deep: tint(surface, accent, if dark { 0.85 } else { 0.92 })
+        ink
+        soft
+        line: if dark { ink } else { ui.Color.mix_srgb(surface, rgb(0xffffffu32), 0.75) }
+        track: tint(surface, accent, if dark { 0.22 } else { 0.24 })
+    }
+}
+
+priv fn role(colours: std.json.Cursor, key: str, or: ui.Color) -> ui.Color {
+    let hex = colours.opt_str(key) ?? .None
+    match hex {
+        .Some(h) => match parse_hex(h) { .Some(v) => rgb(v), .None => or }
+        .None => or
+    }
+}
+
+pub fn parse_hex(text: str) -> Option<u32> {
+    let from: u64 = if text.len() > 0 && text.byte(0) == '#' { 1 } else { 0 }
+    if text.len() - from != 6 { return .None }
+    let v: u32 = 0
+    for i in from..text.len() {
+        let c = text.byte(i)
+        let d = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { return .None }
+        v = v * 16 + d.to_u32()
+    }
+    .Some(v)
+}
+
+/// Reads the shell's scheme file: `{ "mode": "light", "colours": { "primary": "6c782e", .. } }`.
+pub fn from_scheme(text: str) -> Theme fails { std.json.Bad } {
+    let bytes = std.bytes.of_str(text)
+    let doc = std.json.Cursor.new(bytes.view_of())
+    let base = fallback()
+    let colours = doc.field("colours")?
+    from_roles(
+        doc.str_or("mode", "dark")? != "light"
+        role(colours, "surface", base.bg)
+        role(colours, "onSurface", base.ink)
+        role(colours, "onSurfaceVariant", base.soft)
+        role(colours, "primary", rgb(ACCENT))
+    )
+}

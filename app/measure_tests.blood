@@ -1,0 +1,157 @@
+namespace talkback.measure
+
+/// Bursts of tones with pauses, at a known loudness.
+priv fn talk(level: f32, seconds: u64, freq: f32) -> Vec<f32> {
+    let a = talkback.sound.amp(level)
+    let out: Vec<f32> = []
+    for i in 0..seconds * 48000 {
+        let on = i % 48000 < 33600
+        let x = a * std.f32.sin(std.f32.TAU * freq * (i % 48000).to_f32() / talkback.sound.RATE)
+        out.push(if on { x } else { x * 0.001 })
+    }
+    out
+}
+
+priv fn near(a: f32, b: f32, by: f32) -> bool { std.f32.abs(a - b) < by }
+
+priv fn calm() -> Voice { Voice { loudness: -18.0, peak: -4.0, spread: 9.0, background: -60.0, s_sounds: -11.0, tone: Vec.filled(8, 0.0f32) } }
+priv fn made(move sent: Voice) -> Report {
+    let bare = calm()
+    bare.peak = -30.0
+    Report { seconds: 20.0, talking: 14.0, mic: move bare, sent, bleed_removed: 0.0, words_cut: 0.0, clipped: 0, advice: [] }
+}
+priv fn commands(r: Report, s: talkback.settings.Settings) -> str {
+    let out = ""
+    for a in advise(r, s) { out.push("${a.command}; ") }
+    out
+}
+/// EQ on with only a low cut, everything else as at a first start.
+priv fn plain() -> talkback.settings.Settings {
+    let s = talkback.settings.defaults()
+    s.eq = talkback.settings.Equalizer { on: true, bands: [talkback.settings.Band { shape: .LowCut, freq: 80.0 }] }
+    s
+}
+
+test "loudness counts like the standard" {
+    let x: Vec<f32> = []
+    for i in 0..96000u64 { x.push(0.1 * std.f32.sin(std.f32.TAU * 1000.0 * (i % 48000).to_f32() / 48000.0)) }
+    assert near(loudness(x).lufs, -23.0, 0.1)
+}
+
+test "pauses do not make a voice softer" {
+    let x: Vec<f32> = []
+    for i in 0..960000u64 { x.push(if i < 240000 { 0.1 * std.f32.sin(std.f32.TAU * 1000.0 * (i % 48000).to_f32() / 48000.0) } else { 0.0 }) }
+    assert near(loudness(x).lufs, -23.0, 0.3)
+}
+
+test "silence and a steady hum are not talking" {
+    let still: Vec<f32> = Vec.filled(480000, 0.0f32)
+    assert report(still, still, still, talkback.settings.defaults()) is .None
+    let hum: Vec<f32> = []
+    for i in 0..480000u64 { hum.push(0.01 * std.f32.sin(std.f32.TAU * 120.0 * (i % 48000).to_f32() / 48000.0)) }
+    assert report(hum, hum, hum, talkback.settings.defaults()) is .None
+}
+
+test "a recording is measured before and after the steps" {
+    let r = report(talk(-40.0, 8, 500.0), talk(-40.0, 8, 500.0), talk(-28.0, 8, 500.0), talkback.settings.defaults())
+    if r is .Some(r) {
+        assert near(r.talking, 5.7, 0.4)
+        assert near(r.sent.loudness - r.mic.loudness, 12.0, 0.1)
+        assert near(r.sent.peak, -28.0, 0.1)
+        assert near(r.sent.background - r.mic.background, 12.0, 0.2)
+        assert r.words_cut < 0.1
+        assert r.clipped == 0
+    } else { assert false }
+}
+
+test "words the gate swallowed are noticed" {
+    let whole = talk(-30.0, 10, 500.0)
+    let gone = whole.clone()
+    for i in 96000..144000u64 { gone[i] = gone[i] * 0.01 }
+    if report(whole, whole, gone, talkback.settings.defaults()) is .Some(r) { assert near(r.words_cut, 10.0, 2.0) } else { assert false }
+}
+
+test "a good voice is left alone" { assert commands(made(move calm()), plain()) == "" }
+
+test "a soft voice gets gain, or make-up behind the compressor" {
+    let v = calm()
+    v.loudness = -25.2
+    let s = plain()
+    assert commands(made(move v), s) == "talkback gain 19; "
+    s.comp.on = true
+    let v = calm()
+    v.loudness = -25.2
+    assert commands(made(move v), s) == "talkback set comp.make-up 10; "
+}
+
+test "a peaky voice gets the compressor along with the gain" {
+    let r = made(move calm())
+    r.sent.loudness = -34.0
+    r.mic.peak = -20.0
+    assert commands(r, plain()) == "talkback gain 28; talkback set comp.starts-at -20; talkback set comp.strength 3; talkback comp on; "
+}
+
+test "rumble moves the low cut up, but never into the voice" {
+    let v = calm()
+    v.tone[0] = 20.0
+    let s = plain()
+    assert commands(made(v.clone()), s) == "talkback eq set 1 100; "
+    s.eq.bands[0].freq = 110.0
+    assert commands(made(move v), s) == ""
+}
+
+test "a high voice is not given bass it does not have" {
+    let v = calm()
+    v.tone[1] = -25.0
+    assert commands(made(move v), plain()) == ""
+}
+
+test "an existing dot is changed before a new one is added" {
+    let v = calm()
+    v.tone[2] = 6.0
+    let s = plain()
+    assert commands(made(move v), s) == "talkback eq add bell 250 -3 1; "
+    s.eq.bands.push(talkback.settings.Band { shape: .Bell, freq: 300.0, db: -2.0 })
+    let v = calm()
+    v.tone[2] = 6.0
+    assert commands(made(move v), s) == "talkback eq set 2 -5; "
+}
+
+test "dots that were never on are not switched on by surprise" {
+    let v = calm()
+    v.tone[2] = 6.0
+    assert commands(made(move v), talkback.settings.defaults()) == "talkback eq clear; talkback eq add low-cut 80; talkback eq add bell 250 -3 1; talkback eq on; "
+}
+
+test "a gate only when there is room for one" {
+    let v = calm()
+    v.background = -45.0
+    let r = made(move v)
+    r.mic.loudness = -30.0
+    r.mic.background = -57.0
+    assert commands(r, plain()) == "talkback set gate.opens-at -35.5; talkback set gate.turns-down 12; talkback gate on; "
+    r.mic.background = -45.0
+    let a = advise(r, plain())
+    assert a.len() == 1 && a[0].command == ""
+}
+
+test "every suggested command is one the command line takes" {
+    let v = Voice { loudness: -40.0, peak: -20.0, spread: 20.0, background: -40.0, s_sounds: 0.0, tone: [9.0, 9.0, 9.0, 9.0, 9.0, -9.0, 9.0, 15.0] }
+    let r = made(move v)
+    r.words_cut = 20.0
+    r.mic.loudness = -30.0
+    r.mic.background = -60.0
+    for gate in [false, true] {
+        let s = talkback.settings.defaults()
+        s.gate.on = gate
+        for a in advise(r, s) {
+            if a.command == "" { continue }
+            let args: Vec<str> = []
+            let words = a.command.split(" ")
+            for i in 1..words.len() { args.push(words[i].clone()) }
+            let ok = try { talkback.cli.edit(mut s, args)? is .Some(_) } catch { talkback.cli.Wrong { .. } => false }
+            assert ok
+        }
+        assert s.comp.on && s.eq.on && s.gate.on
+    }
+}

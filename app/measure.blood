@@ -1,0 +1,357 @@
+/// What a recording of a voice says in numbers, and what to change about it. Pure: no files, no sound.
+///
+/// "Usual" is the middle of 41 LibriVox readers, measured with this same math. See AGENTS.md.
+namespace talkback.measure
+
+priv const FFT: u64 = 4096
+priv const HOP: u64 = 2048
+priv const BANDS: u64 = 25
+/// Third-octave bands, and how loud a usual voice is in each, next to its own middle.
+priv const CENTER: [f32; 25] = [
+    63.0, 80.0, 100.0, 125.0, 160.0, 200.0, 250.0, 315.0, 400.0, 500.0, 630.0, 800.0, 1000.0
+    1250.0, 1600.0, 2000.0, 2500.0, 3150.0, 4000.0, 5000.0, 6300.0, 8000.0, 10000.0, 12500.0, 16000.0
+]
+priv const USUAL: [f32; 25] = [
+    -24.3, -24.7, -10.1, -2.8, 2.9, 4.1, 3.3, 5.5, 6.3, 5.0, 5.0, -0.9, -2.4
+    -2.8, -2.9, -5.1, -7.1, -7.9, -7.5, -6.2, -7.5, -10.9, -14.8, -19.9, -28.4
+]
+
+/// A part of the voice people have a word for.
+pub struct Area { name: str, from: u64, to: u64, freq: f32, lo: f32, hi: f32 }
+
+/// `lo` and `hi` are how far from usual still sounds fine.
+pub fn areas() -> Vec<Area> {
+    [
+        Area { name: "Rumble", from: 0, to: 2, freq: 70.0, lo: -90.0, hi: 8.0 },
+        Area { name: "Depth", from: 2, to: 5, freq: 125.0, lo: -90.0, hi: 8.0 },
+        Area { name: "Warmth", from: 5, to: 8, freq: 250.0, lo: -4.0, hi: 4.0 },
+        Area { name: "Body", from: 8, to: 11, freq: 500.0, lo: -4.0, hi: 4.0 },
+        Area { name: "Middle", from: 11, to: 15, freq: 1100.0, lo: -4.0, hi: 4.0 },
+        Area { name: "Clarity", from: 15, to: 19, freq: 2800.0, lo: -3.0, hi: 5.0 },
+        Area { name: "Crispness", from: 19, to: 22, freq: 6300.0, lo: -8.0, hi: 8.0 },
+        Area { name: "Air", from: 22, to: 25, freq: 12000.0, lo: -10.0, hi: 12.0 },
+    ]
+}
+
+/// One place the voice was listened to.
+@derive(std.Json)
+pub struct Voice {
+    /// LUFS, the way streaming services count.
+    loudness: f32
+    peak: f32
+    /// Between the soft and the loud words, in dB.
+    spread: f32
+    /// Between words, in dB.
+    background: f32
+    /// The loudest "s", next to the whole voice.
+    s_sounds: f32
+    /// One number per area: how far from usual, in dB.
+    tone: Vec<f32>
+}
+
+@derive(std.Json)
+pub struct Advice { command: str, why: str }
+
+@derive(std.Json)
+pub struct Report {
+    seconds: f32
+    talking: f32
+    /// The mic before the steps (after Bleed), and what other people get.
+    mic: Voice
+    sent: Voice
+    /// How much Bleed took out between words. Near 0 when nothing was playing.
+    bleed_removed: f32
+    /// How much of the talking was turned down like silence, in percent.
+    words_cut: f32
+    /// Moments the mic itself was too loud for its input.
+    clipped: u64
+    advice: Vec<Advice>
+}
+
+/// Loudness moment by moment.
+priv struct Moments { bands: Vec<f32> = [], level: Vec<f32> = [], n: u64 = 0 }
+
+priv fn power_db(p: f32) -> f32 { if p > 0.000000000001 { 10.0 * std.f32.log10(p) } else { -120.0 } }
+
+priv fn moments(x: Vec<f32>) -> Moments {
+    let m = Moments {}
+    let edge: Vec<u64> = []
+    for c in CENTER {
+        edge.push(std.f32.ceil(c * 0.8908987 * FFT.to_f32() / talkback.sound.RATE).to_u64())
+        edge.push(std.f32.ceil(c * 1.1224620 * FFT.to_f32() / talkback.sound.RATE).to_u64())
+    }
+    let window: Vec<f32> = []
+    for i in 0..FFT { window.push(0.5 - 0.5 * std.f32.cos(std.f32.TAU * i.to_f32() / FFT.to_f32())) }
+    let at: u64 = 0
+    while at + FFT <= x.len() {
+        let re: Vec<f32> = Vec.with_capacity(FFT)
+        for i in 0..FFT { re.push(x[at + i] * window[i]) }
+        let im: Vec<f32> = Vec.filled(FFT, 0.0f32)
+        talkback.sound.fft(mut re, mut im)
+        let whole: f32 = 0.0
+        for b in 0..BANDS {
+            let sum: f32 = 0.0
+            for k in edge[b * 2]..edge[b * 2 + 1] { sum += re[k] * re[k] + im[k] * im[k] }
+            sum = sum * 5.3333333 / (FFT * FFT).to_f32()
+            m.bands.push(sum)
+            if b >= 3 { whole += sum }
+        }
+        m.level.push(power_db(whole))
+        m.n += 1
+        at += HOP
+    }
+    m
+}
+
+/// The value that `part` of the list (0 to 1) is below.
+priv fn rank(v: Vec<f32>, part: f32) -> f32 {
+    if v.len() == 0 { return -120.0 }
+    let s: Vec<i64> = []
+    for x in v { s.push((x * 1000.0).to_i64()) }
+    s.sort()
+    s[((s.len() - 1).to_f32() * part + 0.5).to_u64()].to_f32() / 1000.0
+}
+
+/// When the voice is there. All false when nobody talks.
+priv fn talking(level: Vec<f32>) -> Vec<bool> {
+    let floor = rank(level, 0.05)
+    let top = rank(level, 0.95)
+    let line = std.f32.max(floor + 10.0, top - 25.0)
+    let out: Vec<bool> = []
+    for l in level { out.push(top - floor > 14.0 && top > -75.0 && l > line) }
+    out
+}
+
+priv struct Loud { lufs: f32, spread: f32 }
+
+/// One filter step; `h` holds its memory.
+priv fn pass(x: f64, b: [f64; 3], a: [f64; 2], mut h: Vec<f64>, at: u64) -> f64 {
+    let y = b[0] * x + h[at]
+    h[at] = b[1] * x - a[0] * y + h[at + 1]
+    h[at + 1] = b[2] * x - a[1] * y
+    y
+}
+
+/// Loudness as in ITU-R BS.1770: weighted like the ear, in moments of 0.4 s, without the pauses.
+priv fn loudness(x: Vec<f32>) -> Loud {
+    let h: Vec<f64> = Vec.filled(4, 0.0f64)
+    let tenth: Vec<f64> = []
+    let sum: f64 = 0.0
+    for i in 0..x.len() {
+        let y = pass(x[i].to_f64(), [1.53512485958697, -2.69169618940638, 1.19839281085285], [-1.69065929318241, 0.73248077421585], mut h, 0)
+        let z = pass(y, [1.0, -2.0, 1.0], [-1.99004745483398, 0.99007225036621], mut h, 2)
+        sum += z * z
+        if (i + 1) % 4800 == 0 { tenth.push(sum / 4800.0); sum = 0.0 }
+    }
+    let blocks: Vec<f32> = []
+    if tenth.len() >= 4 { for i in 0..tenth.len() - 3 { blocks.push(((tenth[i] + tenth[i + 1] + tenth[i + 2] + tenth[i + 3]) / 4.0).to_f32()) } }
+    let line = average(blocks, -70.0) - 10.0
+    let heard: Vec<f32> = []
+    for b in blocks { let l = power_db(b) - 0.691; if l > -70.0 && l > line { heard.push(l) } }
+    Loud { lufs: average(blocks, std.f32.max(line, -70.0)), spread: if heard.len() == 0 { 0.0 } else { rank(heard, 0.95) - rank(heard, 0.1) } }
+}
+
+priv fn average(blocks: Vec<f32>, over: f32) -> f32 {
+    let sum: f32 = 0.0
+    let n: u64 = 0
+    for b in blocks { if power_db(b) - 0.691 > over { sum += b; n += 1 } }
+    if n == 0 { -70.0 } else { power_db(sum / n.to_f32()) - 0.691 }
+}
+
+priv fn voice(x: Vec<f32>, m: Moments, says: Vec<bool>) -> Voice {
+    let peak: f32 = 0.0
+    for v in x { peak = std.f32.max(peak, std.f32.abs(v)) }
+    let sum: Vec<f32> = Vec.filled(BANDS, 0.0f32)
+    let n: f32 = 0.0
+    let quiet: Vec<f32> = []
+    let sharp: Vec<f32> = []
+    for i in 0..m.n {
+        if !says[i] { quiet.push(m.level[i]); continue }
+        n += 1.0
+        for b in 0..BANDS { sum[b] += m.bands[i * BANDS + b] }
+        sharp.push(power_db(m.bands[i * BANDS + 19] + m.bands[i * BANDS + 20] + m.bands[i * BANDS + 21]))
+    }
+    let whole: f32 = 0.0
+    let middle: f32 = 0.0
+    let off: Vec<f32> = []
+    for b in 0..BANDS {
+        whole += sum[b] / n
+        let d = power_db(sum[b] / n)
+        off.push(d - USUAL[b])
+        if b >= 5 && b < 18 { middle += (d - USUAL[b]) / 13.0 }
+    }
+    let tone: Vec<f32> = []
+    for a in areas() {
+        let t: f32 = 0.0
+        for b in a.from..a.to { t += (off[b] - middle) / (a.to - a.from).to_f32() }
+        tone.push(t)
+    }
+    let l = loudness(x)
+    Voice { loudness: l.lufs, peak: talkback.sound.db(peak), spread: l.spread, background: rank(quiet, 0.3), s_sounds: rank(sharp, 0.95) - power_db(whole), tone }
+}
+
+/// Everything about one recording: the bare mic, the mic after Bleed, and what goes out. Nothing when
+/// there was too little talking to say anything.
+pub fn report(raw: Vec<f32>, clean: Vec<f32>, sent: Vec<f32>, s: talkback.settings.Settings) -> Option<Report> {
+    let mc = moments(clean)
+    let ms = moments(sent)
+    let mr = moments(raw)
+    let says = talking(mc.level)
+    let words: u64 = 0
+    for t in says { if t { words += 1 } }
+    let step = HOP.to_f32() / talkback.sound.RATE
+    if words.to_f32() * step < 3.0 { return .None }
+
+    // What the steps do to a usual word. Far less than that means a word was taken for silence.
+    let lift: Vec<f32> = []
+    for i in 0..mc.n { if says[i] { lift.push(ms.level[i] - mc.level[i]) } }
+    let usual = rank(lift, 0.5)
+    let cut: f32 = 0.0
+    for l in lift { if l < usual - 10.0 { cut += 100.0 / lift.len().to_f32() } }
+
+    let before: f32 = 0.0
+    let after: f32 = 0.0
+    for i in 0..mc.n {
+        if says[i] { continue }
+        before += std.f32.pow(10.0, mr.level[i] / 10.0)
+        after += std.f32.pow(10.0, mc.level[i] / 10.0)
+    }
+    let clipped: u64 = 0
+    for i in 1..raw.len() { if std.f32.abs(raw[i]) >= 0.999 && std.f32.abs(raw[i - 1]) >= 0.999 { clipped += 1 } }
+    let r = Report {
+        seconds: raw.len().to_f32() / talkback.sound.RATE, talking: words.to_f32() * step
+        mic: voice(clean, mc, says), sent: voice(sent, ms, says)
+        bleed_removed: std.f32.max(power_db(before) - power_db(after), 0.0), words_cut: cut, clipped, advice: []
+    }
+    r.advice = advise(r, s)
+    .Some(r)
+}
+
+/// Where the voice should end up, in LUFS.
+pub const TARGET: f32 = -18.0
+
+priv fn half(v: f32) -> f32 { std.f32.round(v * 2.0) / 2.0 }
+priv fn say(v: f32) -> str { talkback.settings.number(v, 1) }
+
+/// The commands that would bring this voice closer to usual, most important first. Careful on purpose:
+/// it goes about half the way, and the next listen shows what is left.
+pub fn advise(r: Report, s: talkback.settings.Settings) -> Vec<Advice> {
+    let out: Vec<Advice> = []
+    let v = r.sent
+    if r.clipped > 0 { out.push(Advice { command: "", why: "The mic is too loud for its input. Turn its knob on the mixer down; nothing here can repair that." }) }
+    if r.words_cut > 3.0 && s.gate.on {
+        out.push(Advice { command: "talkback set gate.opens-at ${say(std.f32.max(s.gate.opens_at - 5.0, -70.0))}", why: "the gate is cutting into soft words" })
+    }
+
+    let more = half(TARGET - v.loudness)
+    let boost = if s.gain.on { s.gain.boost } else { 0.0 }
+    let now = boost
+    if v.loudness < -20.0 || v.loudness > -14.0 {
+        let why = if more > 0.0 { "too soft" } else { "too loud" }
+        if s.comp.on && s.comp.make_up + more >= 0.0 && s.comp.make_up + more <= 18.0 {
+            out.push(Advice { command: "talkback set comp.make-up ${say(s.comp.make_up + more)}", why })
+        } else {
+            now = std.f32.clamp(boost + more, 0.0, 30.0)
+            if now != boost { out.push(Advice { command: "talkback gain ${say(now)}", why }) }
+            if !s.gain.on { out.push(Advice { command: "talkback gain on", why: "" }) }
+            if boost + more > 32.0 { out.push(Advice { command: "", why: "The mic is very soft. Turn its knob on the mixer up, or move closer to it." }) }
+        }
+    }
+
+    // Tone. With the EQ off its dots do nothing yet, so start without them.
+    let dots: Vec<Advice> = []
+    let has_cut = false
+    if s.eq.on { for b in s.eq.bands { if b.shape is .LowCut { has_cut = true } } }
+    if !has_cut { dots.push(Advice { command: "talkback eq add low-cut 80", why: "keeps thumps and rumble out, never touches the voice" }) }
+    else if v.tone[0] > areas()[0].hi {
+        for k in 0..s.eq.bands.len() {
+            let b = s.eq.bands[k]
+            if b.shape is .LowCut && b.freq < 110.0 { dots.push(Advice { command: "talkback eq set ${k + 1} ${say(std.f32.min(b.freq + 20.0, 110.0))}", why: "still a lot of rumble" }) }
+        }
+    }
+    let list = areas()
+    for i in 1..list.len() {
+        let a = list[i]
+        let t = v.tone[i]
+        // One loud s proves little; it moves a few dB from take to take.
+        let sharp = a.name == "Crispness" && v.s_sounds > -4.0 && t > 5.0
+        if t >= a.lo && t <= a.hi && !sharp { continue }
+        // Lifting the top also lifts hiss.
+        if t < a.lo && i >= 6 && v.background > -50.0 { continue }
+        let by = if sharp { -3.0 } else { half(std.f32.clamp(-t * 0.5, -4.0, 4.0)) }
+        let why = if sharp { "sharp s sounds" } else { "${talkback.cli.lower(a.name)} is ${say(std.f32.abs(half(t)))} dB ${if t > 0.0 { "over" } else { "under" }} usual" }
+        if a.name == "Air" { if by > 0.0 { dots.push(Advice { command: "talkback eq add high-shelf 10000 ${say(by)}", why }) }; continue }
+        let there: u64 = 0
+        if s.eq.on { for k in 0..s.eq.bands.len() {
+            let b = s.eq.bands[k]
+            if b.shape is .Bell && b.freq >= CENTER[a.from] * 0.9 && b.freq <= CENTER[a.to - 1] * 1.1 { there = k + 1 }
+        } }
+        if there > 0 {
+            let to = std.f32.clamp(s.eq.bands[there - 1].db + by, -12.0, 12.0)
+            dots.push(Advice { command: "talkback eq set $there ${say(to)}", why })
+        } else { dots.push(Advice { command: "talkback eq add bell ${say(a.freq)} ${say(by)} 1", why }) }
+    }
+    if dots.len() > 0 && !s.eq.on {
+        if s.eq.bands.len() > 0 { out.push(Advice { command: "talkback eq clear", why: "its dots were never in use" }) }
+        for d in dots { out.push(Advice { command: d.command.clone(), why: d.why.clone() }) }
+        out.push(Advice { command: "talkback eq on", why: "" })
+    } else { for d in dots { out.push(Advice { command: d.command.clone(), why: d.why.clone() }) } }
+
+    // More gain alone would only press the loud moments into the limit.
+    let pressed = s.limit.on && !s.comp.on && r.mic.peak + now - s.limit.never_above > 5.0
+    if v.spread > 11.0 || pressed {
+        let why = if pressed { "loud moments press into the limit" } else { "soft and loud words are far apart" }
+        if !s.comp.on {
+            out.push(Advice { command: "talkback set comp.starts-at -20", why })
+            out.push(Advice { command: "talkback set comp.strength 3", why: "" })
+            out.push(Advice { command: "talkback comp on", why: "" })
+        } else if s.comp.starts_at > -40.0 { out.push(Advice { command: "talkback set comp.starts-at ${say(s.comp.starts_at - 3.0)}", why }) }
+    }
+
+    if v.background > -50.0 && !s.gate.on {
+        // Where the gate sits, both of these are louder by the boost.
+        let room = r.mic.background + now
+        let gap = r.mic.loudness - r.mic.background
+        if gap >= 22.0 {
+            out.push(Advice { command: "talkback set gate.opens-at ${say(half(std.f32.clamp(room + gap * 0.35, -70.0, -15.0)))}", why: "the room is loud between your words" })
+            out.push(Advice { command: "talkback set gate.turns-down 12", why: "" })
+            out.push(Advice { command: "talkback gate on", why: "" })
+        } else { out.push(Advice { command: "", why: "The room is nearly as loud as your voice. Move closer to the mic; a gate would cut into words." }) }
+    }
+    out
+}
+
+/// The report for people: what it was, what goes out, and what is good.
+pub fn text(r: Report) -> str {
+    let out = "Heard ${say0(r.seconds)} s, ${say0(r.talking)} s of it talking. Nothing was saved.\n\n"
+    out.push(row("", "mic", "sent", "good"))
+    out.push(row("Loudness", tenths(r.mic.loudness), tenths(r.sent.loudness), "-20 to -14 LUFS"))
+    out.push(row("Loudest moment", tenths(r.mic.peak), tenths(r.sent.peak), "under -1 dB"))
+    out.push(row("Soft to loud", tenths(r.mic.spread), tenths(r.sent.spread), "under 11 dB"))
+    out.push(row("Between words", tenths(r.mic.background), tenths(r.sent.background), "under -50 dB"))
+    out.push(row("Sharpest s", tenths(r.mic.s_sounds), tenths(r.sent.s_sounds), "under -4 dB, next to the voice"))
+    out.push("\nTone, in dB next to a usual voice\n")
+    let i: u64 = 0
+    for a in areas() {
+        let good = if a.lo < -80.0 { "under +${say(a.hi)}" } else { "${say(a.lo)} to +${say(a.hi)}" }
+        let to = CENTER[a.to - 1] * 1.12
+        out.push(row(a.name, signed(r.mic.tone[i]), signed(r.sent.tone[i]), "$good, ${hz(CENTER[a.from] * 0.89)} to ${hz(to)}"))
+        i += 1
+    }
+    if r.bleed_removed > 3.0 { out.push("\nYour speakers were playing. Bleed took out ${say0(r.bleed_removed)} dB between words.\n") }
+    if r.words_cut > 3.0 { out.push("\n${say0(r.words_cut)}% of the talking was turned down like silence.\n") }
+    if r.advice.len() == 0 { out.push("\nNothing stands out. Leave it as it is.\n"); return out }
+    out.push("\nWorth trying\n")
+    for a in r.advice {
+        out.push(if a.command == "" { "  ${a.why}\n" } else if a.why == "" { "  ${a.command}\n" } else { "  ${talkback.cli.pad(a.command, 37)}${a.why}\n" })
+    }
+    out
+}
+
+priv fn hz(f: f32) -> str { talkback.settings.say(.Hz, std.f32.round(f / 10.0) * 10.0) }
+priv fn say0(v: f32) -> str { talkback.settings.number(v, 0) }
+/// Always one decimal, so columns line up.
+priv fn tenths(v: f32) -> str { let n = say(v); if n.contains(".") { n } else { "$n.0" } }
+priv fn signed(v: f32) -> str { let n = tenths(v); if v > 0.0 && n != "0.0" { "+$n" } else { n } }
+priv fn right(s: str, n: u64) -> str { if s.len() >= n { s.clone() } else { "${std.text.repeat(" ", n - s.len())}$s" } }
+priv fn row(name: str, a: str, b: str, good: str) -> str { "${talkback.cli.pad(name, 16)}${right(a, 7)}${right(b, 9)}    $good\n" }

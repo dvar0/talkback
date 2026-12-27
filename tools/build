@@ -1,0 +1,6 @@
+#!/bin/sh
+# Builds the app to build/talkback, and next to it the plugin that takes the speakers out of the mic.
+cd "$(dirname "$0")/.." && mkdir -p build || exit 1
+${CC:-cc} -std=c23 -Wall -Wextra -O3 -ffast-math -fno-finite-math-only -fvisibility=hidden -shared -fPIC \
+    bleed/bleed.c -o build/talkback-bleed.so.new -lm && mv build/talkback-bleed.so.new build/talkback-bleed.so || exit 1
+exec tools/blood build talkback.main -o build/talkback "$@"

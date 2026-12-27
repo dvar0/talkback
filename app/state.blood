@@ -1,0 +1,337 @@
+/// What the window knows, and what each click or drag does to it.
+namespace talkback.window
+
+pub enum Tab { Mic, Mix }
+
+/// One line in the Mix.
+pub struct Row {
+    name: str
+    note: str = ""
+    /// 0 to 1, as the slider shows it.
+    volume: f32 = 1.0
+    /// False for apps that have no volume of their own, like FL Studio.
+    can_turn: bool = true
+    running: bool = true
+    /// Discord never goes to the virtual mic, or people would hear themselves.
+    kept_out: bool = false
+    level: f32 = 0.0
+    /// Names to find its icon by.
+    names: Vec<str> = []
+}
+
+pub enum Msg {
+    Frame, Look
+    ShowTab(Tab), Pick(talkback.settings.Step), Switch
+    Turn { knob: talkback.settings.Knob, ratio: f32 }
+    Press { x: f32, y: f32, w: f32, h: f32, clicks: u32 }
+    Pull { x: f32, y: f32, w: f32, h: f32 }
+    LetGo
+    Menu, Scene(str), Power, HearMyself, Undo
+    Volume { row: u64, ratio: f32 }
+    Me(u64), Them(u64)
+}
+
+pub struct App {
+    s: talkback.settings.Settings
+    theme: talkback.theme.Theme
+    tab: Tab = .Mic
+    step: talkback.settings.Step = .Comp
+    /// The EQ dot the three EQ sliders act on.
+    dot: u64 = 1
+    menu: bool = false
+    holding: bool = false
+    /// True while the virtual mic is running.
+    live: bool = false
+    /// The virtual mic was just started and has not shown up yet.
+    starting: bool = false
+    /// App icons, by the name in the Mix.
+    icons: Vec<(str, ui.ImageId)> = []
+    /// Settings changed here and not saved yet.
+    dirty: bool = false
+    /// Noise removal can't work until a package is installed.
+    no_noise: bool = false
+    /// Our own bleed plugin is not next to the program.
+    no_bleed: bool = false
+    /// What Undo goes back to, when something else changed the settings.
+    undo: Option<talkback.settings.Settings> = .None
+    rows: Vec<Row> = []
+    /// Volumes to send out: (row, 0 to 1).
+    turned: Vec<(u64, f32)> = []
+    /// Set when Power is pressed, for the main loop to act on.
+    want_power: bool = false
+
+    /// The mic as it is, and after what the speakers play was taken out.
+    raw: Vec<f32> = []
+    voice: Vec<f32> = []
+    /// Readings ever taken; `voice` holds the last ones.
+    heard: u64 = 0
+    /// Which reading the right edge of the picture is at. Moves smoothly between readings.
+    edge: f64 = 0.0
+    wave: Vec<f32> = []
+    bars: Vec<f32> = []
+    trace: talkback.sound.Trace = talkback.sound.Trace { before: [], after: [] }
+    last_ns: u64 = 0
+}
+
+pub fn new_app(s: talkback.settings.Settings, theme: talkback.theme.Theme) -> App {
+    let a = App { s: s.clone(), theme }
+    for _ in 0..talkback.sound.KEEP { a.raw.push(talkback.sound.FLOOR); a.voice.push(talkback.sound.FLOOR) }
+    for _ in 0..talkback.sound.BARS { a.bars.push(-90.0) }
+    a
+}
+
+/// Adds loudness readings, keeping the last `KEEP`.
+pub fn hear(mut a: App, levels: Vec<(f32, f32)>) {
+    let n = levels.len()
+    if n == 0 { return }
+    let keep = talkback.sound.KEEP
+    for i in 0..keep {
+        a.raw[i] = if i + n < keep { a.raw[i + n] } else { levels[i + n - keep].0 }
+        a.voice[i] = if i + n < keep { a.voice[i + n] } else { levels[i + n - keep].1 }
+    }
+    a.heard += n
+}
+
+/// Moves the picture along and works out what the open step does to it.
+pub fn frame(mut a: App, now_ns: u64) {
+    let dt = if a.last_ns == 0 || now_ns < a.last_ns { 0.016 } else { (now_ns - a.last_ns).to_f64() / 1000000000.0 }
+    a.last_ns = now_ns
+    // Run a little behind the mic, so the newest column is always whole.
+    let want = a.heard.to_f64() - 24.0
+    a.edge += dt / talkback.sound.HOP_S.to_f64()
+    let off = want - a.edge
+    if off > 90.0 || off < -90.0 { a.edge = want } else { a.edge += off * 0.06 }
+    let tone = talkback.sound.tone_shift(a.bars, a.s.eq)
+    a.trace = talkback.sound.trace(a.voice, a.s, a.step, tone)
+    if a.step is .Bleed { a.trace.before = a.raw.clone() }
+}
+
+/// Blends a new spectrum in: quick to rise, slow to fall.
+pub fn settle_bars(mut a: App, fresh: Vec<f32>) {
+    for i in 0..a.bars.len() {
+        if i < fresh.len() {
+            let k: f32 = if fresh[i] > a.bars[i] { 0.45 } else { 0.10 }
+            a.bars[i] += (fresh[i] - a.bars[i]) * k
+        }
+    }
+}
+
+/// Fills the Mix from what is running. `hold` keeps the sliders where they are, while one is being dragged.
+pub fn show_graph(mut a: App, g: talkback.graph.Graph, hold: bool) {
+    let was = a.rows.clone()
+    a.live = talkback.graph.find(g, talkback.chain.VOICE) is .Some(_)
+    if a.live { a.starting = false }
+    let rows: Vec<Row> = []
+    let me = Row { name: talkback.settings.MY_MIC, note: mic_note(a.live, talkback.graph.listeners(g, talkback.chain.OUT)), running: a.live }
+    if talkback.graph.find(g, talkback.chain.VOICE) is .Some(n) { me.volume = n.volume }
+    rows.push(me)
+    for p in talkback.commands.apps(g, a.s) {
+        rows.push(Row {
+            name: p.name.clone(), names: p.names.clone(), volume: p.volume, can_turn: p.can_turn, kept_out: talkback.wires.kept_out(p.name)
+            note: if talkback.wires.kept_out(p.name) { "kept out, no echo" } else if !p.can_turn { "set its volume inside it" } else { "" }
+        })
+    }
+    // Programs you have sent somewhere stay listed when they are closed, so a scene is easy to read.
+    for r in a.s.routes {
+        let there = !r.them && r.me
+        for x in rows { if x.name == r.app { there = true } }
+        if !there { rows.push(Row { name: r.app.clone(), note: "not running", running: false, names: talkback.graph.names_of(r.app) }) }
+    }
+    for i in 0..rows.len() {
+        for w in was {
+            if w.name != rows[i].name { continue }
+            if hold { rows[i].volume = w.volume }
+            if rows[i].running { rows[i].level = w.level }
+        }
+    }
+    a.rows = move rows
+}
+
+/// Who is using the virtual mic, or what to do so that someone does.
+pub fn mic_note(live: bool, by: Vec<str>) -> str {
+    if !live { return "off" }
+    if by.len() == 0 { "choose \"Talkback\" in Discord" } else if by.len() == 1 { "${by[0]} is using it" } else { "${by[0]} and ${by.len() - 1} more" }
+}
+
+/// Moves the level bars: up at once, down slowly enough to follow by eye.
+pub fn show_levels(mut a: App, lanes: Vec<str>, peaks: Vec<f32>, dt: f32) {
+    for i in 0..a.rows.len() {
+        let now: f32 = 0.0
+        for k in 0..lanes.len() {
+            // Left and right arrive added together.
+            let both: f32 = if a.rows[i].name == talkback.settings.MY_MIC { 1.0 } else { 0.5 }
+            if lanes[k] == a.rows[i].name && k < peaks.len() { now = talkback.levels.reach(peaks[k] * both, a.rows[i].volume) }
+        }
+        a.rows[i].level = std.f32.max(now, std.f32.max(a.rows[i].level - dt * 0.9, 0.0))
+    }
+}
+
+pub fn icon_of(a: App, name: str) -> Option<ui.ImageId> {
+    for x in a.icons { if x.0 == name { return .Some(x.1) } }
+    .None
+}
+
+priv fn changed(mut a: App) {
+    a.dirty = true
+    a.s.note = ""
+    a.undo = .None
+}
+
+/// Everything a click or a drag can do. Sound and files are left to the main loop.
+pub fn act(mut a: App, move msg: Msg) {
+    match move msg {
+        .Frame | .Look => {}
+        .ShowTab(t) => { a.tab = t; a.menu = false }
+        .Pick(st) => a.step = st
+        .Switch => {
+            talkback.settings.set_on(mut a.s, a.step, !talkback.settings.is_on(a.s, a.step))
+            changed(mut a)
+        }
+        .Turn { knob, ratio } => {
+            let sp = talkback.settings.spec(knob)
+            talkback.settings.write(mut a.s, knob, a.dot, tidy(sp.unit, talkback.settings.from_ratio(sp, ratio)))
+            changed(mut a)
+        }
+        .Press { x, y, w, h, clicks } => press(mut a, x, y, w, h, clicks)
+        .Pull { x, y, w, h } => if a.holding { pull(mut a, x, y, w, h) }
+        .LetGo => a.holding = false
+        .Menu => a.menu = !a.menu
+        .Scene(name) => {
+            a.menu = false
+            if talkback.settings.use_scene(mut a.s, name) { changed(mut a) }
+        }
+        .Power => { a.menu = false; a.want_power = true }
+        .HearMyself => { a.s.hear_myself = !a.s.hear_myself; changed(mut a) }
+        .Undo => {
+            if a.undo is .Some(old) { a.s = old.clone() }
+            changed(mut a)
+        }
+        .Volume { row, ratio } => if row < a.rows.len() && a.rows[row].can_turn {
+            let v = talkback.settings.clamp(ratio, 0.0, 1.0)
+            a.rows[row].volume = v
+            a.turned.push((row, v))
+        }
+        .Me(row) => if row < a.rows.len() {
+            let r = talkback.settings.route_of(a.s, a.rows[row].name)
+            talkback.settings.set_route(mut a.s, r.app, !r.me, r.them)
+            changed(mut a)
+        }
+        .Them(row) => if row < a.rows.len() && !a.rows[row].kept_out {
+            let r = talkback.settings.route_of(a.s, a.rows[row].name)
+            talkback.settings.set_route(mut a.s, r.app, r.me, !r.them)
+            changed(mut a)
+        }
+    }
+}
+
+/// Rounds to what the label shows, so the number read is the number set.
+pub fn tidy(unit: talkback.settings.Unit, v: f32) -> f32 {
+    match unit {
+        .SignedDb | .Octaves | .Ratio => std.f32.round(v * 10.0) / 10.0
+        .Hz => if v >= 1000.0 { std.f32.round(v / 10.0) * 10.0 } else { std.f32.round(v) }
+        _ => std.f32.round(v)
+    }
+}
+
+/// How far an arrow key moves a slider: a fiftieth of it, but never less than the label can show.
+pub fn nudge_of(sp: talkback.settings.Spec) -> f32 {
+    if sp.log { return 0.02 }
+    let least: f32 = match sp.unit { .SignedDb | .Octaves | .Ratio => 0.1, _ => 1.0 }
+    std.f32.max(0.02, least / (sp.hi - sp.lo))
+}
+
+// The picture's own drags: the dotted line, and the EQ dots.
+
+/// The knob the dotted line stands for, for the steps that have one.
+pub fn line_of(st: talkback.settings.Step) -> Option<talkback.settings.Knob> {
+    match st {
+        .Gate => .Some(.OpensAt)
+        .Comp => .Some(.StartsAt)
+        .Limit => .Some(.NeverAbove)
+        _ => .None
+    }
+}
+
+/// Loudness to height and back. The top 56 points stay free for the words.
+pub fn y_of(db: f32, h: f32) -> f32 { h - talkback.settings.clamp((db + 66.0) / 66.0, 0.0, 1.0) * (h - 56.0) }
+pub fn db_at(y: f32, h: f32) -> f32 { (h - y) / (h - 56.0) * 66.0 - 66.0 }
+
+pub fn x_of(freq: f32, w: f32) -> f32 { std.f32.ln(freq / 25.0) / std.f32.ln(720.0) * w }
+pub fn freq_at(x: f32, w: f32) -> f32 { 25.0 * std.f32.pow(720.0, x / w) }
+pub fn eq_y(db: f32, h: f32) -> f32 { h * 0.5 - db * h * 0.0285 }
+pub fn eq_db_at(y: f32, h: f32) -> f32 { (h * 0.5 - y) / (h * 0.0285) }
+
+pub fn dot_at(a: App, i: u64, w: f32, h: f32) -> (f32, f32) {
+    let f = a.s.eq.bands[i].freq
+    (x_of(f, w), talkback.settings.clamp(eq_y(talkback.sound.curve_db(a.s.eq, f), h), 14.0, h - 14.0))
+}
+
+priv fn near_dot(a: App, x: f32, y: f32, w: f32, h: f32) -> Option<u64> {
+    let best: Option<u64> = .None
+    let reach: f32 = 22.0
+    for i in 0..a.s.eq.bands.len() {
+        let (dx, dy) = dot_at(a, i, w, h)
+        let d = std.f32.hypot(dx - x, dy - y)
+        if d < reach { reach = d; best = .Some(i) }
+    }
+    best
+}
+
+priv fn press(mut a: App, x: f32, y: f32, w: f32, h: f32, clicks: u32) {
+    a.menu = false
+    if a.step is .Eq {
+        let hit = near_dot(a, x, y, w, h)
+        if clicks >= 2u32 {
+            double(mut a, hit, x, y, w, h)
+            return
+        }
+        if hit is .Some(i) { a.dot = i; a.holding = true }
+        return
+    }
+    if line_of(a.step) is .Some(_) && talkback.settings.is_on(a.s, a.step) {
+        a.holding = true
+        pull(mut a, x, y, w, h)
+    }
+}
+
+/// Double-click: on a dot it goes away, on empty space a new bell appears.
+priv fn double(mut a: App, hit: Option<u64>, x: f32, y: f32, w: f32, h: f32) {
+    match hit {
+        .Some(i) => {
+            if !(a.s.eq.bands[i].shape is .Bell) { return }
+            try { let _ = a.s.eq.bands.remove(i)? } catch { std.NotFound { .. } => {} }
+            if a.dot >= a.s.eq.bands.len() { a.dot = 0 }
+        }
+        .None => {
+            let bells: u64 = 0
+            for b in a.s.eq.bands { if b.shape is .Bell { bells += 1 } }
+            if bells >= talkback.chain.BELLS { return }
+            a.s.eq.bands.push(talkback.settings.Band {
+                shape: .Bell
+                freq: tidy(.Hz, talkback.settings.clamp(freq_at(x, w), 25.0, 18000.0))
+                db: tidy(.SignedDb, talkback.settings.clamp(eq_db_at(y, h), -12.0, 12.0))
+            })
+            a.dot = a.s.eq.bands.len() - 1
+            a.holding = true
+        }
+    }
+    changed(mut a)
+}
+
+priv fn pull(mut a: App, x: f32, y: f32, w: f32, h: f32) {
+    if a.step is .Eq {
+        talkback.settings.write(mut a.s, .Freq, a.dot, tidy(.Hz, freq_at(x, w)))
+        // The curve at a dot includes its neighbours; take their part out so the dot follows the hand.
+        if a.dot < a.s.eq.bands.len() {
+            let b = a.s.eq.bands[a.dot]
+            let others = talkback.sound.curve_db(a.s.eq, b.freq) - talkback.sound.band_db(b, b.freq)
+            talkback.settings.write(mut a.s, .Amount, a.dot, tidy(.SignedDb, eq_db_at(y, h) - others))
+        }
+        changed(mut a)
+        return
+    }
+    if line_of(a.step) is .Some(k) {
+        talkback.settings.write(mut a.s, k, 0, tidy(.Db, db_at(y, h)))
+        changed(mut a)
+    }
+}

@@ -1,0 +1,50 @@
+/// Where the settings live on disk. The window, the command line and the engine meet here:
+/// whoever changes something writes the file, and the others notice.
+namespace talkback.store
+
+pub struct Places {
+    /// ~/.config/talkback
+    dir: str
+    settings: str
+    /// How things were before the last change from outside the window, for Undo.
+    before: str
+    /// The generated PipeWire setup, and the folder it is in.
+    engine: str
+    engine_dir: str
+    colors: str
+}
+
+pub fn places() -> Places needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let config = std.sys.Env.var_non_empty("XDG_CONFIG_HOME") ?? "$home/.config"
+    let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? "$home/.local/state"
+    let run = std.sys.Env.var_non_empty("XDG_RUNTIME_DIR") ?? "/tmp"
+    Places {
+        dir: "$config/talkback"
+        settings: "$config/talkback/settings.json"
+        before: "$config/talkback/settings.prev.json"
+        engine: "$run/talkback/pipewire.conf"
+        engine_dir: "$run/talkback"
+        colors: "$state/caelestia/scheme.json"
+    }
+}
+
+/// Changes whenever the file is replaced. 0 when there is no file.
+pub fn stamp(path: str) -> u64 needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        st.inode * 1000003 % 4294967291 + st.modified.ns.to_u64() % 4294967291 + st.len
+    } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// The settings in `path`, or nothing when it is missing or broken.
+pub fn load(path: str) -> Option<talkback.settings.Settings> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    if text == "" { return .None }
+    try { .Some(talkback.settings.from_text(text)?) } catch { std.json.Bad { .. } => .None }
+}
+
+pub fn save(p: Places, path: str, s: talkback.settings.Settings) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(p.dir)?
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(talkback.settings.to_text(s)).view_of())?
+}

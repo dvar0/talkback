@@ -1,0 +1,8 @@
+namespace talkback.indicator
+
+test "finds our own window and no other" {
+    let list = "[{\"address\":\"0x1\",\"class\":\"zen\",\"title\":\"Talkback\"},{\"address\":\"0x2\",\"class\":\"talkback\",\"title\":\"Talkback\"}]"
+    assert window_in(list) == .Some("0x2")
+    assert window_in("[]") == .None
+    assert window_in("no such thing") == .None
+}

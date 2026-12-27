@@ -1,0 +1,73 @@
+/// How loud each program is right now, for the Mix. One small listener with a lane per program.
+namespace talkback.levels
+
+/// What the listener is called in PipeWire.
+pub const NAME: str = "talkback.levels"
+pub const LANES: u64 = 8
+priv const FRAME: u64 = 32
+/// Every fourth moment is plenty to find a peak.
+priv const STEP: u64 = 128
+
+pub struct Levels {
+    child: std.sys.IoChild
+    buf: std.bytes.Bytes
+    /// Bytes read so far, to know where a frame starts.
+    at: u64 = 0
+}
+
+pub fn open() -> Levels needs { std.sys.Process } fails { std.sys.IoError } {
+    let c = talkback.engine.helper("pw-record")
+    // It only listens to what the window wires to it, so it costs nothing while the Mix is closed.
+    let props = "{ node.name = $NAME node.description = \"Talkback window levels\" node.autoconnect = false }"
+    for a in ["--raw", "--rate", "48000", "--channels", "$LANES", "--format", "f32", "--latency", "1024", "--target", "0", "-P", props, "-"] {
+        std.sys.arg(mut c, a)
+    }
+    let o = std.sys.SpawnOptions.piped()
+    o.stdin = .Null
+    o.stderr = .Null
+    Levels { child: std.sys.spawn_io(c, o)?, buf: std.bytes.Bytes.new() }
+}
+
+/// The loudest moment on each lane since the last time, as plain sample values.
+pub fn read(mut l: Levels) -> Vec<f32> {
+    let top: Vec<f32> = Vec.filled(LANES, 0.0)
+    for _ in 0..64 {
+        l.buf.clear()
+        let n: u64 = try { l.child.read_stdout_within(mut l.buf, 0)? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { break }
+        peaks(l.buf.view_of(), l.at, mut top)
+        l.at += n
+    }
+    top
+}
+
+/// Raises `top` to the peaks in `bytes`, which start `at` bytes into the stream. Moments cut in half are skipped.
+pub fn peaks(bytes: [u8], at: u64, mut top: Vec<f32>) {
+    let o = (STEP - at % STEP) % STEP
+    while o + FRAME <= bytes.len() {
+        for lane in 0..LANES {
+            let i = o + lane * 4
+            let bits = bytes[i].to_u32() | (bytes[i + 1].to_u32() << 8) | (bytes[i + 2].to_u32() << 16) | (bytes[i + 3].to_u32() << 24)
+            let x = std.f32.abs(std.f32.from_bits(bits))
+            if std.f32.is_finite(x) && x > top[lane] { top[lane] = x }
+        }
+        o += STEP
+    }
+}
+
+/// How far along a volume slider a peak reaches. The slider counts the same way, so full-scale
+/// sound ends exactly at the knob.
+pub fn reach(peak: f32, volume: f32) -> f32 {
+    if peak < 0.00003 || volume <= 0.0 { return 0.0 }
+    std.f32.min(std.f32.pow(peak, 1.0 / 3.0) / volume, 1.0)
+}
+
+/// Gives every program a lane and keeps it there while it runs.
+pub fn seat(mut lanes: Vec<str>, running: Vec<str>) {
+    while lanes.len() < LANES { lanes.push("") }
+    for i in 0..LANES { if !running.contains(lanes[i]) { lanes[i] = "" } }
+    for name in running {
+        if lanes.contains(name) { continue }
+        for i in 0..LANES { if lanes[i] == "" { lanes[i] = name.clone(); break } }
+    }
+}

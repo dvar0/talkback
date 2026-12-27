@@ -1,0 +1,276 @@
+/// What each step does to a voice, worked out from the live mic so the picture can show it.
+///
+/// The real audio runs in PipeWire (see engine.blood). This is the same math on loudness alone:
+/// one number every 256 samples. That makes it cheap enough to rework the last eight seconds
+/// each time a slider moves.
+namespace talkback.sound
+
+pub const RATE: f32 = 48000.0
+/// Samples per loudness reading, and how long one lasts.
+pub const HOP: u64 = 256
+pub const HOP_S: f32 = 0.0053333
+/// How far back the picture goes, in readings (about 8.5 seconds).
+pub const KEEP: u64 = 1600
+/// Anything quieter counts as silence.
+pub const FLOOR: f32 = -96.0
+
+pub fn db(amp: f32) -> f32 {
+    if amp > 0.0000158 { 20.0 * std.f32.log10(amp) } else { FLOOR }
+}
+
+pub fn amp(db: f32) -> f32 { std.f32.pow(10.0, db / 20.0) }
+
+/// How much of the gap to the target is left after one reading, for a move that takes `ms`.
+priv fn ease(ms: f32) -> f32 {
+    if ms <= 0.1 { 0.0 } else { std.f32.exp(-HOP_S * 1000.0 / ms) }
+}
+
+/// Loudness over time, before and after one step.
+pub struct Trace { before: Vec<f32>, after: Vec<f32> }
+
+/// Runs `voice` (loudness in dB, oldest first) through every step up to `upto`.
+/// `tone` is how much the EQ changes the overall loudness of this voice.
+pub fn trace(voice: Vec<f32>, s: talkback.settings.Settings, upto: talkback.settings.Step, tone: f32) -> Trace {
+    let now: Vec<f32> = voice.clone()
+    let was: Vec<f32> = voice.clone()
+    for st in talkback.settings.STEPS {
+        was = now.clone()
+        if talkback.settings.is_on(s, st) { run(mut now, s, st, tone) }
+        if st == upto {
+            // The make-up gain is shown as part of the step after, so what the compressor
+            // takes away stays visible.
+            if st is .Comp && s.comp.on { for i in 0..now.len() { now[i] -= s.comp.make_up } }
+            break
+        }
+    }
+    Trace { before: move was, after: move now }
+}
+
+priv fn run(mut v: Vec<f32>, s: talkback.settings.Settings, st: talkback.settings.Step, tone: f32) {
+    match st {
+        // The real thing has already happened to what we hear.
+        .Bleed => {}
+        .Gain => for i in 0..v.len() { v[i] += s.gain.boost }
+        .Noise => quiet_noise(mut v, s.noise)
+        .Gate => gate(mut v, s.gate)
+        .Eq => for i in 0..v.len() { v[i] += tone }
+        .Comp => compress(mut v, s.comp)
+        .Limit => limit(mut v, s.limit)
+    }
+}
+
+/// Noise removal listens for speech; between words it takes the room away. The room is the
+/// quietest thing heard lately.
+priv fn quiet_noise(mut v: Vec<f32>, n: talkback.settings.Noise) {
+    let room: f32 = -30.0
+    let held: f32 = 0.0
+    let cut: f32 = 0.0
+    let full = -30.0 * n.strictness / 100.0
+    for i in 0..v.len() {
+        let x = v[i]
+        if x > FLOOR { room = if x < room { x * 0.2 + room * 0.8 } else { room + 0.01 } }
+        if x > room + 10.0 { held = n.hold } else { held -= HOP_S * 1000.0 }
+        let want = if held > 0.0 { 0.0 } else { full }
+        let k = ease(if want > cut { 5.0 } else { 40.0 })
+        cut = want + (cut - want) * k
+        v[i] = x + cut
+    }
+}
+
+priv fn gate(mut v: Vec<f32>, g: talkback.settings.Gate) {
+    let held: f32 = 0.0
+    let open = false
+    let cut = -g.turns_down
+    let up = ease(3.0)
+    let down = ease(g.fades_out)
+    for i in 0..v.len() {
+        let x = v[i]
+        if x >= g.opens_at {
+            open = true
+            held = g.stays_open
+        } else if x < g.opens_at - 3.0 {
+            held -= HOP_S * 1000.0
+            if held <= 0.0 { open = false }
+        }
+        let want = if open { 0.0 } else { -g.turns_down }
+        cut = want + (cut - want) * (if want > cut { up } else { down })
+        v[i] = x + cut
+    }
+}
+
+/// How far a steady sound at `x` is turned down, with a soft 6 dB bend at the line.
+pub fn squash(x: f32, line: f32, strength: f32) -> f32 {
+    let over = x - line
+    let slope = 1.0 / strength - 1.0
+    if over <= -3.0 { 0.0 } else if over >= 3.0 { over * slope } else {
+        let a = over + 3.0
+        slope * a * a / 12.0
+    }
+}
+
+priv fn compress(mut v: Vec<f32>, c: talkback.settings.Comp) {
+    let cut: f32 = 0.0
+    let down = ease(c.reacts_in)
+    let up = ease(c.lets_go_in)
+    for i in 0..v.len() {
+        let want = squash(v[i], c.starts_at, c.strength)
+        cut = want + (cut - want) * (if want < cut { down } else { up })
+        v[i] += cut + c.make_up
+    }
+}
+
+priv fn limit(mut v: Vec<f32>, l: talkback.settings.Limit) {
+    let cut: f32 = 0.0
+    let up = ease(l.lets_go_in)
+    for i in 0..v.len() {
+        let want = if v[i] > l.never_above { l.never_above - v[i] } else { 0.0 }
+        cut = if want < cut { want } else { want + (cut - want) * up }
+        v[i] += cut
+    }
+}
+
+/// The bell's Q for a width in octaves.
+pub fn q_of(width: f32) -> f32 {
+    let p = std.f32.exp2(width)
+    std.f32.sqrt(p) / (p - 1.0)
+}
+
+/// How much one dot changes the sound at `freq`, in dB. These are the same filter formulas
+/// PipeWire uses, so the curve is the real one.
+pub fn band_db(b: talkback.settings.Band, freq: f32) -> f32 {
+    if !(b.shape is .LowCut) && b.db == 0.0 { return 0.0 }
+    let w0 = std.f32.TAU * b.freq / RATE
+    let cw = std.f32.cos(w0)
+    let sw = std.f32.sin(w0)
+    let a = std.f32.pow(10.0, b.db / 40.0)
+    let (b0, b1, b2, a0, a1, a2) = match b.shape {
+        .LowCut => {
+            let al = sw * 0.70710677
+            ((1.0 + cw) / 2.0, -1.0 - cw, (1.0 + cw) / 2.0, 1.0 + al, -2.0 * cw, 1.0 - al)
+        }
+        .Bell => {
+            let al = sw / (2.0 * q_of(b.width))
+            (1.0 + al * a, -2.0 * cw, 1.0 - al * a, 1.0 + al / a, -2.0 * cw, 1.0 - al / a)
+        }
+        .LowShelf => {
+            let k = sw * 1.4142135 * std.f32.sqrt(a)
+            (
+                a * (a + 1.0 - (a - 1.0) * cw + k), 2.0 * a * (a - 1.0 - (a + 1.0) * cw), a * (a + 1.0 - (a - 1.0) * cw - k)
+                a + 1.0 + (a - 1.0) * cw + k, -2.0 * (a - 1.0 + (a + 1.0) * cw), a + 1.0 + (a - 1.0) * cw - k
+            )
+        }
+        .HighShelf => {
+            let k = sw * 1.4142135 * std.f32.sqrt(a)
+            (
+                a * (a + 1.0 + (a - 1.0) * cw + k), -2.0 * a * (a - 1.0 + (a + 1.0) * cw), a * (a + 1.0 + (a - 1.0) * cw - k)
+                a + 1.0 - (a - 1.0) * cw + k, 2.0 * (a - 1.0 - (a + 1.0) * cw), a + 1.0 - (a - 1.0) * cw - k
+            )
+        }
+    }
+    let w = std.f32.TAU * freq / RATE
+    let c1 = std.f32.cos(w)
+    let s1 = std.f32.sin(w)
+    let c2 = std.f32.cos(2.0 * w)
+    let s2 = std.f32.sin(2.0 * w)
+    let nr = b0 + b1 * c1 + b2 * c2
+    let ni = b1 * s1 + b2 * s2
+    let dr = a0 + a1 * c1 + a2 * c2
+    let di = a1 * s1 + a2 * s2
+    let ratio = (nr * nr + ni * ni) / (dr * dr + di * di)
+    if ratio > 0.000000001 { 10.0 * std.f32.log10(ratio) } else { -90.0 }
+}
+
+pub fn curve_db(e: talkback.settings.Equalizer, freq: f32) -> f32 {
+    if !e.on { return 0.0 }
+    let sum: f32 = 0.0
+    for b in e.bands { sum += band_db(b, freq) }
+    sum
+}
+
+/// The voice's tone: loudness in `BARS` slices from 25 Hz to 18 kHz.
+pub const BARS: u64 = 64
+priv const FFT: u64 = 2048
+
+pub fn bar_freq(i: f32) -> f32 { 25.0 * std.f32.pow(720.0, i / (BARS - 1).to_f32()) }
+
+/// Fills `bars` (dB) from the last 2048 samples in `wave`, oldest first.
+pub fn spectrum(wave: Vec<f32>, mut bars: Vec<f32>) {
+    let re: Vec<f32> = Vec.with_capacity(FFT)
+    let im: Vec<f32> = Vec.with_capacity(FFT)
+    let from = if wave.len() > FFT { wave.len() - FFT } else { 0 }
+    for i in 0..FFT {
+        let x = if from + i < wave.len() { wave[from + i] } else { 0.0 }
+        let t = i.to_f32() / FFT.to_f32()
+        re.push(x * (0.5 - 0.5 * std.f32.cos(std.f32.TAU * t)))
+        im.push(0.0)
+    }
+    fft(mut re, mut im)
+    bars.clear()
+    for b in 0..BARS {
+        let lo = bar_freq(b.to_f32() - 0.5) * FFT.to_f32() / RATE
+        let hi = bar_freq(b.to_f32() + 0.5) * FFT.to_f32() / RATE
+        let k0 = lo.to_u64()
+        let k1 = std.num.max<u64>(hi.to_u64(), k0 + 1)
+        let sum: f32 = 0.0
+        for k in k0..std.num.min<u64>(k1, FFT / 2) { sum += re[k] * re[k] + im[k] * im[k] }
+        // A full-scale sine reads 0 dB.
+        let p = sum * 16.0 / (FFT * FFT).to_f32()
+        bars.push(if p > 0.000000001 { 10.0 * std.f32.log10(p) } else { -90.0 })
+    }
+}
+
+/// How the EQ changes the loudness of a voice with this spectrum.
+pub fn tone_shift(bars: Vec<f32>, e: talkback.settings.Equalizer) -> f32 {
+    if !e.on || bars.len() < BARS { return 0.0 }
+    let before: f32 = 0.0
+    let after: f32 = 0.0
+    for i in 0..BARS {
+        let p = std.f32.pow(10.0, bars[i] / 10.0)
+        before += p
+        after += p * std.f32.pow(10.0, curve_db(e, bar_freq(i.to_f32())) / 10.0)
+    }
+    if before > 0.0000001 && after > 0.0 { 10.0 * std.f32.log10(after / before) } else { 0.0 }
+}
+
+/// In place; the length is a power of two.
+pub fn fft(mut re: Vec<f32>, mut im: Vec<f32>) {
+    let n = re.len()
+    let j: u64 = 0
+    for i in 1..n {
+        let bit = n / 2
+        while j & bit != 0 {
+            j = j ^ bit
+            bit = bit / 2
+        }
+        j = j | bit
+        if i < j {
+            let r = re[i]
+            re[i] = re[j]
+            re[j] = r
+            let m = im[i]
+            im[i] = im[j]
+            im[j] = m
+        }
+    }
+    let len: u64 = 2
+    while len <= n {
+        let half = len / 2
+        let step = -std.f32.TAU / len.to_f32()
+        for k in 0..half {
+            let wr = std.f32.cos(step * k.to_f32())
+            let wi = std.f32.sin(step * k.to_f32())
+            let i = k
+            while i < n {
+                let o = i + half
+                let xr = re[o] * wr - im[o] * wi
+                let xi = re[o] * wi + im[o] * wr
+                re[o] = re[i] - xr
+                im[o] = im[i] - xi
+                re[i] += xr
+                im[i] += xi
+                i += len
+            }
+        }
+        len = len * 2
+    }
+}

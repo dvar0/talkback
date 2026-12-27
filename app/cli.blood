@@ -1,0 +1,236 @@
+/// The command line: everything the window can do, in words. Made for people and for agents.
+namespace talkback.cli
+
+pub struct Wrong { why: str }
+
+pub const HELP: str = "talkback                         open the window
+talkback on | off                start or stop the virtual mic
+talkback status [--json]         show everything
+talkback undo                    go back to how it was before the last command
+
+talkback gain 12                 make the voice 12 dB louder
+talkback gate on | off           any step: bleed gain noise gate eq comp limit
+talkback set comp.starts-at -20  change one setting; 'talkback keys' lists them all
+talkback eq                      list the EQ dots
+talkback eq add bell 300 -4      also: low-cut 80, low-shelf 120 3, high-shelf 10000 2
+talkback eq set 2 -3 [250] [0.7] amount, then frequency and width if they should change
+talkback eq remove 2             'talkback eq clear' removes them all
+
+talkback scene freestyle         also: just-talking, game-night
+talkback send Zen on             other people hear Zen; 'My mic' works too
+talkback hear Zen off            you stop hearing Zen
+talkback hear myself on          hear your own voice live
+talkback volume Zen 60           in percent
+
+talkback listen 30               hears you talk for 30 seconds, measures it and suggests changes; [--json]
+
+talkback preset save discord     also: load, remove, or just 'talkback preset' for a list
+talkback input 2                 which input of the device the microphone is on
+"
+
+/// Commands that only edit the settings. Returns what to say about it, or nothing when the
+/// command is not one of these.
+pub fn edit(mut s: talkback.settings.Settings, args: Vec<str>) -> Option<str> fails { Wrong } {
+    let n = args.len()
+    let what = word(args, 0)
+    if step_called(what) is .Some(st) {
+        if n == 2 && (args[1] == "on" || args[1] == "off") {
+            talkback.settings.set_on(mut s, st, args[1] == "on")
+            return .Some("${talkback.settings.step_name(st)} is ${args[1]}")
+        }
+        if st is .Gain && n == 2 { return .Some(set(mut s, .Boost, args[1])?) }
+        if st is .Eq { return eq(mut s, args)? }
+        fail Wrong { why: "say 'talkback $what on', 'talkback $what off', or 'talkback set $what.<setting> <value>' ('talkback keys' lists them)" }
+    }
+    match what {
+        "set" => {
+            if n != 3 { fail Wrong { why: "say 'talkback set <setting> <value>', for example 'talkback set gate.opens-at -40'" } }
+            for st in talkback.settings.STEPS {
+                if st is .Eq { continue }
+                for k in talkback.settings.knobs(st) {
+                    if talkback.settings.spec(k).key == args[1] { return .Some(set(mut s, k, args[2])?) }
+                }
+            }
+            if args[1].starts_with("eq.") { fail Wrong { why: "EQ dots are changed with 'talkback eq set <number> <amount> [frequency] [width]'" } }
+            fail Wrong { why: "there is no setting called ${args[1]}; 'talkback keys' lists them" }
+        }
+        "scene" => {
+            for sc in talkback.settings.scenes() {
+                if plain(sc.name) == plain(word(args, 1)) {
+                    let _ = talkback.settings.use_scene(mut s, sc.name)
+                    return .Some("Scene is ${sc.name}")
+                }
+            }
+            fail Wrong { why: "the scenes are just-talking, freestyle and game-night" }
+        }
+        "send" | "hear" => {
+            let on = word(args, n - 1)
+            if n < 3 || (on != "on" && on != "off") { fail Wrong { why: "say 'talkback $what <program> on' or 'talkback $what <program> off'" } }
+            let app = join(args, 1, n - 1)
+            if plain(app) == "myself" || plain(app) == "my-mic" || plain(app) == "mic" { app = talkback.settings.MY_MIC }
+            if what == "send" && talkback.wires.kept_out(app) { fail Wrong { why: "$app always stays out, or the people on the call would hear themselves" } }
+            let r = talkback.settings.route_of(s, app)
+            if what == "send" { r.them = on == "on" } else { r.me = on == "on" }
+            talkback.settings.set_route(mut s, app, r.me, r.them)
+            let who = if what == "send" { "They" } else { "You" }
+            return .Some(if on == "on" { "$who hear $app" } else { "$who don't hear $app" })
+        }
+        "input" => {
+            let i = std.num.parse_u64(word(args, 1)) ?? 0
+            if i == 0 { fail Wrong { why: "say 'talkback input 1' or 'talkback input 2'" } }
+            s.input = i
+            return .Some("Using input $i")
+        }
+        _ => return .None
+    }
+}
+
+priv fn eq(mut s: talkback.settings.Settings, args: Vec<str>) -> Option<str> fails { Wrong } {
+    let n = args.len()
+    if n < 2 { return .None }
+    let spot = (std.num.parse_u64(word(args, 2)) ?? 0)
+    match args[1] {
+        "add" => {
+            let shape: talkback.settings.Shape = match word(args, 2) {
+                "bell" => .Bell
+                "low-cut" => .LowCut
+                "low-shelf" => .LowShelf
+                "high-shelf" => .HighShelf
+                _ => fail Wrong { why: "say 'talkback eq add bell 300 -4'; other shapes are low-cut, low-shelf and high-shelf" }
+            }
+            let b = talkback.settings.Band { shape, freq: value(.Hz, word(args, 3))? }
+            if !(shape is .LowCut) { b.db = value(.SignedDb, word(args, 4))? }
+            if n > 5 { b.width = value(.Octaves, args[5])? }
+            // There is room for one of each special shape, so a new one takes the old one's place.
+            let bells: u64 = 0
+            for i in 0..s.eq.bands.len() {
+                if s.eq.bands[i].shape is .Bell { bells += 1 } else if s.eq.bands[i].shape == shape {
+                    s.eq.bands[i] = b
+                    return .Some("${dot(b)}")
+                }
+            }
+            if shape is .Bell && bells >= talkback.chain.BELLS { fail Wrong { why: "there is room for ${talkback.chain.BELLS} bells; remove one first" } }
+            s.eq.bands.push(b)
+            return .Some("Added ${dot(b)}")
+        }
+        "set" => {
+            if spot == 0 || spot > s.eq.bands.len() || n < 4 { fail Wrong { why: "say 'talkback eq set <number> <amount> [frequency] [width]'; 'talkback eq' shows the numbers" } }
+            let i = spot - 1
+            if s.eq.bands[i].shape is .LowCut {
+                talkback.settings.write(mut s, .Freq, i, value(.Hz, args[3])?)
+            } else {
+                talkback.settings.write(mut s, .Amount, i, value(.SignedDb, args[3])?)
+                if n > 4 { talkback.settings.write(mut s, .Freq, i, value(.Hz, args[4])?) }
+                if n > 5 { talkback.settings.write(mut s, .Width, i, value(.Octaves, args[5])?) }
+            }
+            return .Some(dot(s.eq.bands[i]))
+        }
+        "remove" => {
+            if spot == 0 || spot > s.eq.bands.len() { fail Wrong { why: "say 'talkback eq remove <number>'; 'talkback eq' shows the numbers" } }
+            let gone = s.eq.bands[spot - 1]
+            try { let _ = s.eq.bands.remove(spot - 1)? } catch { std.NotFound { .. } => {} }
+            return .Some("Removed ${dot(gone)}")
+        }
+        "clear" => {
+            s.eq.bands.clear()
+            return .Some("Removed all EQ dots")
+        }
+        _ => fail Wrong { why: "'talkback eq' can add, set, remove and clear" }
+    }
+}
+
+priv fn set(mut s: talkback.settings.Settings, k: talkback.settings.Knob, text: str) -> str fails { Wrong } {
+    let sp = talkback.settings.spec(k)
+    let v = value(sp.unit, text)?
+    if v < sp.lo || v > sp.hi {
+        fail Wrong { why: "${sp.key} goes from ${talkback.settings.say(sp.unit, sp.lo)} to ${talkback.settings.say(sp.unit, sp.hi)}" }
+    }
+    talkback.settings.write(mut s, k, 0, v)
+    "${talkback.settings.step_name(sp.step)}: ${lower(sp.label)} ${talkback.settings.say(sp.unit, v)}"
+}
+
+/// Reads "-3", "+3", "-3dB", "70%", "4:1", "1.2k", "300Hz", "150ms".
+priv fn value(unit: talkback.settings.Unit, text: str) -> f32 fails { Wrong } {
+    let t = lower(text)
+    for end in ["db", "khz", "hz", "ms", "%", ":1", "oct"] {
+        if t.ends_with(end) { t = "${t[0..t.len() - end.len()]}${if end == "khz" { "k" } else { "" }}" }
+    }
+    let times: f64 = 1.0
+    if t.ends_with("k") && unit is .Hz { t = t[0..t.len() - 1].clone(); times = 1000.0 }
+    if t.starts_with("+") { t = t[1..t.len()].clone() }
+    try { (std.num.parse_f64(t)? * times).to_f32() } catch { std.Malformed { .. } => fail Wrong { why: if text == "" { "a number is missing" } else { "'$text' is not a number" } } }
+}
+
+pub fn dot(b: talkback.settings.Band) -> str {
+    let at = talkback.settings.say(.Hz, b.freq)
+    match b.shape {
+        .LowCut => "low cut $at"
+        .Bell => "bell $at ${talkback.settings.say(.SignedDb, b.db)}, ${talkback.settings.say(.Octaves, b.width)} wide"
+        .LowShelf => "low shelf $at ${talkback.settings.say(.SignedDb, b.db)}"
+        .HighShelf => "high shelf $at ${talkback.settings.say(.SignedDb, b.db)}"
+    }
+}
+
+pub fn eq_list(s: talkback.settings.Settings) -> str {
+    let out = ""
+    for i in 0..s.eq.bands.len() { out.push("${i + 1}  ${dot(s.eq.bands[i])}\n") }
+    out
+}
+
+/// Every setting with its range and what it is now.
+pub fn keys(s: talkback.settings.Settings) -> str {
+    let out = ""
+    for st in talkback.settings.STEPS {
+        if st is .Eq { continue }
+        for k in talkback.settings.knobs(st) {
+            let sp = talkback.settings.spec(k)
+            let now = talkback.settings.say(sp.unit, talkback.settings.read(s, k, 0))
+            out.push("${pad(sp.key, 18)}${pad(now, 10)}${sp.label}, ${talkback.settings.say(sp.unit, sp.lo)} to ${talkback.settings.say(sp.unit, sp.hi)}\n")
+        }
+    }
+    out
+}
+
+/// One line per step.
+pub fn steps(s: talkback.settings.Settings) -> str {
+    let out = ""
+    for st in talkback.settings.STEPS {
+        let line = ""
+        if !talkback.settings.is_on(s, st) { line = "off" } else if st is .Eq {
+            for b in s.eq.bands { line = if line == "" { dot(b) } else { "$line; ${dot(b)}" } }
+        } else {
+            for k in talkback.settings.knobs(st) {
+                let sp = talkback.settings.spec(k)
+                let one = "${lower(sp.label)} ${talkback.settings.say(sp.unit, talkback.settings.read(s, k, 0))}"
+                line = if line == "" { one } else { "$line, $one" }
+            }
+        }
+        if line == "" { line = "on" }
+        out.push("${pad(talkback.settings.step_name(st), 7)}$line\n")
+    }
+    out
+}
+
+/// "Game night" and "game-night" are the same name.
+pub fn plain(name: str) -> str { std.text.replace(lower(name), " ", "-") }
+
+pub fn lower(s: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..s.len() { let c = s.byte(i); out.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+    std.bytes.to_str(out.view_of()) ?? s.clone()
+}
+
+pub fn pad(s: str, n: u64) -> str { if s.len() >= n { "$s " } else { "$s${std.text.repeat(" ", n - s.len())}" } }
+
+priv fn word(args: Vec<str>, i: u64) -> str { if i < args.len() { args[i].clone() } else { "" } }
+
+pub fn join(args: Vec<str>, from: u64, to: u64) -> str {
+    let out = ""
+    for i in from..to { if i < args.len() { out = if out == "" { args[i].clone() } else { "$out ${args[i]}" } } }
+    out
+}
+
+priv fn step_called(name: str) -> Option<talkback.settings.Step> {
+    for st in talkback.settings.STEPS { if lower(talkback.settings.step_name(st)) == name { return .Some(st) } }
+    .None
+}

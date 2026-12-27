@@ -1,0 +1,185 @@
+/// What PipeWire is running right now: programs, devices, and the wires between them.
+/// Built from the JSON that `pw-dump --monitor` prints, first in full and then as things change.
+namespace talkback.graph
+
+pub struct Node {
+    id: u64
+    /// Never used twice, unlike the id. Pins point at this.
+    serial: u64 = 0
+    name: str
+    class: str = ""
+    /// What people call it: "Zen", "FL Studio".
+    app: str = ""
+    /// A JACK program: it wires itself up and has no volume of its own.
+    jack: bool = false
+    /// 0 to 1, as the volume keys count it.
+    volume: f32 = 1.0
+    /// Other names for the program, to find its icon by.
+    names: Vec<str> = []
+}
+
+pub struct Port { id: u64, node: u64, index: u64, out: bool }
+
+pub struct Link { id: u64, from: u64, to: u64, from_node: u64, to_node: u64 }
+
+pub struct Graph {
+    nodes: Vec<Node> = []
+    ports: Vec<Port> = []
+    links: Vec<Link> = []
+    /// Node names.
+    speakers: str = ""
+    microphone: str = ""
+    /// Nodes told to play somewhere else than the speakers, and where: (node, serial number of the target).
+    pins: Vec<(u64, u64)> = []
+}
+
+priv fn text_at(n: std.json.DocNode, key: str) -> str {
+    if n.get(key) is .Some(v) { v.as_str() ?? "" } else { "" }
+}
+
+priv fn number_at(n: std.json.DocNode, key: str) -> u64 {
+    if n.get(key) is .Some(v) { v.as_u64() ?? 0 } else { 0 }
+}
+
+/// Takes in one JSON array of objects. An object without info has gone away.
+pub fn update(mut g: Graph, json: [u8]) fails { std.json.Bad } {
+    let doc = std.json.Doc.parse_bytes(json)?
+    let root = doc.root()
+    let it = root.elems()
+    while it.next(root) is .Some(o) {
+        let id = number_at(o, "id")
+        let kind = text_at(o, "type")
+        if kind == "PipeWire:Interface:Metadata" { metadata(mut g, o); continue }
+        if o.get("info") is .Some(info) && info.is_object() {
+            if info.get("props") is .Some(props) {
+                match kind {
+                    "PipeWire:Interface:Node" => { forget(mut g, id); g.nodes.push(node(id, info, props)) }
+                    "PipeWire:Interface:Port" => {
+                        forget(mut g, id)
+                        // Only sound; MIDI and video have their own formats.
+                        if text_at(props, "format.dsp") == "32 bit float mono audio" && !(text_at(props, "port.monitor") == "true" || truth(props, "port.monitor")) {
+                            g.ports.push(Port {
+                                id, node: number_at(props, "node.id"), index: number_at(props, "port.id")
+                                out: text_at(info, "direction") == "output"
+                            })
+                        }
+                    }
+                    "PipeWire:Interface:Link" => {
+                        forget(mut g, id)
+                        g.links.push(Link {
+                            id, from: number_at(info, "output-port-id"), to: number_at(info, "input-port-id")
+                            from_node: number_at(info, "output-node-id"), to_node: number_at(info, "input-node-id")
+                        })
+                    }
+                    _ => {}
+                }
+            }
+        } else if kind == "" { forget(mut g, id) }
+        else if o.get("info") is .Some(info) { if info.is_null() { forget(mut g, id) } }
+    }
+}
+
+priv fn truth(n: std.json.DocNode, key: str) -> bool {
+    if n.get(key) is .Some(v) { v.as_bool() ?? false } else { false }
+}
+
+priv fn forget(mut g: Graph, id: u64) {
+    g.nodes.retain({ n => n.id != id })
+    g.ports.retain({ p => p.id != id })
+    g.links.retain({ l => l.id != id })
+}
+
+priv fn node(id: u64, info: std.json.DocNode, props: std.json.DocNode) -> Node {
+    let name = text_at(props, "node.name")
+    let jack = text_at(props, "client.api") == "jack"
+    let said = text_at(props, "application.name")
+    let n = Node { id, serial: number_at(props, "object.serial"), name: name.clone(), class: text_at(props, "media.class"), jack }
+    n.app = friendly(if said == "" || jack { name } else { said })
+    for x in [text_at(props, "application.icon-name"), text_at(props, "application.process.binary"), said, name] {
+        if x != "" && !n.names.contains(x) { n.names.push(x.clone()) }
+    }
+    for x in names_of(n.app) { if !n.names.contains(x) { n.names.push(x.clone()) } }
+    if info.get("params") is .Some(params) {
+        if params.get("Props") is .Some(list) {
+            let it = list.elems()
+            while it.next(list) is .Some(p) {
+                if p.get("channelVolumes") is .Some(vs) && vs.len() > 0 {
+                    let top: f64 = 0.0
+                    let vi = vs.elems()
+                    while vi.next(vs) is .Some(v) { top = std.f64.max(top, v.as_f64() ?? 0.0) }
+                    n.volume = std.f32.pow(top.to_f32(), 1.0 / 3.0)
+                }
+                if truth(p, "mute") { n.volume = 0.0 }
+            }
+        }
+    }
+    n
+}
+
+/// The name people know a program by.
+pub fn friendly(name: str) -> str {
+    let n = if name.ends_with(".exe") { name[0..name.len() - 4].clone() } else { name.clone() }
+    if n == "FL64" { "FL Studio" } else if n == "WEBRTC VoiceEngine" { "Discord" } else { n }
+}
+
+/// What a program we only know by our own name for it may be called elsewhere.
+pub fn names_of(app: str) -> Vec<str> { if app == "Discord" { ["discord", "vesktop"] } else { [app.clone()] } }
+
+/// Programs that are listening to a node, by name.
+pub fn listeners(g: Graph, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if find(g, name) is .Some(n) {
+        for l in g.links {
+            if l.from_node != n.id { continue }
+            for m in g.nodes { if m.id == l.to_node && !m.name.starts_with("talkback.") && !out.contains(m.app) { out.push(m.app.clone()) } }
+        }
+    }
+    out
+}
+
+priv fn metadata(mut g: Graph, o: std.json.DocNode) {
+    let called = if o.get("props") is .Some(p) { text_at(p, "metadata.name") } else { "" }
+    if called != "" && called != "default" { return }
+    if o.get("metadata") is .Some(list) {
+        // The full state is sent each time.
+        let pins: Vec<(u64, u64)> = []
+        let it = list.elems()
+        while it.next(list) is .Some(m) {
+            let key = text_at(m, "key")
+            if m.get("value") is .Some(v) {
+                if key == "default.audio.sink" { g.speakers = text_at(v, "name") }
+                if key == "default.audio.source" { g.microphone = text_at(v, "name") }
+                if key == "target.object" { pins.push((number_at(m, "subject"), v.as_u64() ?? std.num.parse_u64(v.as_str() ?? "") ?? 0)) }
+            }
+        }
+        g.pins = move pins
+    }
+}
+
+pub fn find(g: Graph, name: str) -> Option<Node> {
+    for n in g.nodes { if n.name == name { return .Some(n.clone()) } }
+    .None
+}
+
+/// Where a node is pinned to, or 0.
+pub fn pin_of(g: Graph, node: u64) -> u64 {
+    for p in g.pins { if p.0 == node { return p.1 } }
+    0
+}
+
+/// The node's sound ports in order: what goes in, or what comes out.
+pub fn ports_of(g: Graph, node: u64, out: bool) -> Vec<u64> {
+    let list: Vec<(u64, u64)> = []
+    for p in g.ports { if p.node == node && p.out == out { list.push((p.index, p.id)) } }
+    list.sort()
+    let ids: Vec<u64> = []
+    for p in list { ids.push(p.1) }
+    ids
+}
+
+/// A program that plays sound. Our own parts and other plumbing are left out.
+pub fn is_app(g: Graph, n: Node) -> bool {
+    if n.name.starts_with("talkback.") || n.name.starts_with("ee_") { return false }
+    if n.class == "Stream/Output/Audio" { return true }
+    n.jack && n.class == "" && ports_of(g, n.id, true).len() > 0
+}

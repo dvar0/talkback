@@ -1,0 +1,218 @@
+/// Works out who should be wired to what. Pure: it only reads the graph and the settings.
+namespace talkback.wires
+
+/// What has to be done to make the graph match the settings.
+pub struct Plan {
+    /// (output port, input port)
+    add: Vec<(u64, u64)> = []
+    /// Link ids.
+    cut: Vec<u64> = []
+    /// Nodes to send to the dead end, because you don't want to hear them.
+    hush: Vec<u64> = []
+    /// Nodes to let back out to the speakers.
+    free: Vec<u64> = []
+}
+
+/// People on a call must never get their own voices back.
+pub fn kept_out(app: str) -> bool { app == "Discord" || app == "vesktop" || app == "Vesktop" || app == "discord" }
+
+/// Pairs up ports. One output feeds every input; one input takes every output.
+priv fn pair(mut into: Vec<(u64, u64)>, from: Vec<u64>, to: Vec<u64>) {
+    if from.len() == 0 || to.len() == 0 { return }
+    for i in 0..std.num.max<u64>(from.len(), to.len()) {
+        if from.len() > 1 && to.len() > 1 && (i >= from.len() || i >= to.len()) { break }
+        into.push((from[i % from.len()], to[i % to.len()]))
+    }
+}
+
+priv fn first(v: Vec<u64>, n: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for x in v { if out.len() < n { out.push(x) } }
+    out
+}
+priv fn first_two(v: Vec<u64>) -> Vec<u64> { first(v, 2) }
+
+/// The port the microphone itself comes in on.
+pub fn mic_port(g: talkback.graph.Graph, s: talkback.settings.Settings) -> Option<u64> {
+    let device = if s.device != "" { s.device.clone() } else { g.microphone.clone() }
+    if device == talkback.chain.OUT { return .None }
+    if talkback.graph.find(g, device) is .Some(d) {
+        let outs = talkback.graph.ports_of(g, d.id, true)
+        if outs.len() == 0 { return .None }
+        return .Some(outs[if s.input >= 1 && s.input <= outs.len() { s.input - 1 } else { 0 }])
+    }
+    .None
+}
+
+/// Everything the speakers play, for taking it back out of the mic. Never your own voice: taking that
+/// out would take you out too. FL Studio plays your voice whenever it has your mic, so then it stays out.
+priv fn playing(mut want: Vec<(u64, u64)>, g: talkback.graph.Graph, speakers: Vec<u64>, into: Vec<u64>) {
+    let mics: Vec<u64> = []
+    for n in g.nodes { if n.name == g.microphone || n.class == "Audio/Source" || n.name.starts_with("talkback.") { mics.push(n.id) } }
+    let own = mics.clone()
+    for n in g.nodes {
+        if !n.jack { continue }
+        for l in g.links { if l.to_node == n.id && mics.contains(l.from_node) { own.push(n.id) } }
+    }
+    for l in g.links {
+        if own.contains(l.from_node) { continue }
+        for i in 0..speakers.len() { if l.to == speakers[i] && !want.contains((l.from, into[i])) { want.push((l.from, into[i])) } }
+    }
+}
+
+pub fn plan(g: talkback.graph.Graph, s: talkback.settings.Settings) -> Plan {
+    let p = Plan {}
+    let want: Vec<(u64, u64)> = []
+    let ours: Vec<u64> = []
+    let mix: Vec<u64> = []
+    let speakers: Vec<u64> = []
+    if talkback.graph.find(g, g.speakers) is .Some(n) { speakers = first_two(talkback.graph.ports_of(g, n.id, false)) }
+    if talkback.graph.find(g, talkback.chain.MIX) is .Some(n) {
+        ours.push(n.id)
+        mix = talkback.graph.ports_of(g, n.id, false)
+    }
+
+    // The microphone into the effects.
+    if talkback.graph.find(g, talkback.chain.IN) is .Some(n) {
+        ours.push(n.id)
+        let into = talkback.graph.ports_of(g, n.id, false)
+        if into.len() > 0 { if mic_port(g, s) is .Some(from) { want.push((from, into[0])) } }
+        if into.len() == 3 && s.bleed.on { playing(mut want, g, speakers, [into[1], into[2]]) }
+    }
+
+    // Your voice, after the effects.
+    if talkback.graph.find(g, talkback.chain.VOICE) is .Some(n) {
+        ours.push(n.id)
+        // Its second port is only for the window.
+        let outs = first(talkback.graph.ports_of(g, n.id, true), 1)
+        if s.they_hear_me { pair(mut want, outs, mix) }
+        if s.hear_myself { pair(mut want, outs, speakers) }
+    }
+
+    let quiet: u64 = 0
+    if talkback.graph.find(g, talkback.chain.QUIET) is .Some(n) { quiet = n.serial }
+    for n in g.nodes {
+        if !talkback.graph.is_app(g, n) { continue }
+        let r = talkback.settings.route_of(s, n.app)
+        let outs = first_two(talkback.graph.ports_of(g, n.id, true))
+        if r.them && !kept_out(n.app) { pair(mut want, outs, mix) }
+        if n.jack {
+            // Nobody else looks after its wires. Leave them alone until asked to change them.
+            let said = false
+            for q in s.routes { if q.app == n.app { said = true } }
+            if !said { continue }
+            let heard = false
+            for l in g.links {
+                if l.from_node == n.id && to_speakers(g, l.to_node) {
+                    heard = true
+                    if !r.me { p.cut.push(l.id) }
+                }
+            }
+            if r.me && !heard { pair(mut want, outs, speakers) }
+        } else {
+            let hushed = quiet != 0 && talkback.graph.pin_of(g, n.id) == quiet
+            if !r.me && !hushed && quiet != 0 { p.hush.push(n.id) }
+            if r.me && hushed { p.free.push(n.id) }
+        }
+    }
+
+    for w in want {
+        let there = false
+        for l in g.links { if l.from == w.0 && l.to == w.1 { there = true } }
+        if !there { p.add.push(w) }
+    }
+    // Anything on our own parts that is not wanted goes, except the window and `talkback listen` hearing your voice.
+    let watching: Vec<u64> = []
+    for name in [talkback.levels.NAME, talkback.ear.TAP, talkback.listen.NAME] { if talkback.graph.find(g, name) is .Some(n) { watching.push(n.id) } }
+    for l in g.links {
+        let touches = (ours.contains(l.to_node) || ours.contains(l.from_node)) && !watching.contains(l.to_node)
+        if touches && !want.contains((l.from, l.to)) { p.cut.push(l.id) }
+    }
+    p
+}
+
+priv fn to_speakers(g: talkback.graph.Graph, id: u64) -> bool {
+    for n in g.nodes { if n.id == id { return n.class == "Audio/Sink" } }
+    false
+}
+
+/// The window's own listening program: the microphone as it is, and after the speakers were taken out.
+pub fn tap(g: talkback.graph.Graph, s: talkback.settings.Settings) -> Plan {
+    let p = Plan {}
+    if talkback.graph.find(g, talkback.ear.TAP) is .Some(n) {
+        let into = talkback.graph.ports_of(g, n.id, false)
+        let want: Vec<(u64, u64)> = []
+        if into.len() == 2 {
+            if mic_port(g, s) is .Some(from) { want.push((from, into[0])) }
+            if clean_port(g) is .Some(from) { want.push((from, into[1])) }
+        }
+        settle(mut p, g, n.id, want)
+    }
+    p
+}
+
+/// `talkback listen`: the microphone as it is, after the speakers were taken out, and as other people get it.
+pub fn listen(g: talkback.graph.Graph, s: talkback.settings.Settings) -> Plan {
+    let p = Plan {}
+    if talkback.graph.find(g, talkback.listen.NAME) is .Some(n) {
+        let into = talkback.graph.ports_of(g, n.id, false)
+        let want: Vec<(u64, u64)> = []
+        if into.len() == 3 && talkback.graph.find(g, talkback.chain.VOICE) is .Some(v) {
+            let outs = talkback.graph.ports_of(g, v.id, true)
+            if mic_port(g, s) is .Some(from) {
+                want.push((from, into[0]))
+                want.push((clean_port(g) ?? from, into[1]))
+            }
+            if outs.len() > 0 { want.push((outs[0], into[2])) }
+        }
+        settle(mut p, g, n.id, want)
+    }
+    p
+}
+
+/// Where the microphone comes out right after bleed removal.
+pub fn clean_port(g: talkback.graph.Graph) -> Option<u64> {
+    if talkback.graph.find(g, talkback.chain.VOICE) is .Some(v) {
+        let outs = talkback.graph.ports_of(g, v.id, true)
+        if outs.len() == 2 { return .Some(outs[1]) }
+    }
+    .None
+}
+
+/// Makes the wires into one node exactly `want`.
+priv fn settle(mut p: Plan, g: talkback.graph.Graph, node: u64, want: Vec<(u64, u64)>) {
+    for w in want {
+        let there = false
+        for l in g.links { if l.from == w.0 && l.to == w.1 { there = true } }
+        if !there { p.add.push(w) }
+    }
+    for l in g.links { if l.to_node == node && !want.contains((l.from, l.to)) { p.cut.push(l.id) } }
+}
+
+/// Wires each program to its lane of the level listener. No lanes takes all wires out.
+pub fn levels(g: talkback.graph.Graph, lanes: Vec<str>) -> Plan {
+    let p = Plan {}
+    if talkback.graph.find(g, talkback.levels.NAME) is .Some(tap) {
+        let into = talkback.graph.ports_of(g, tap.id, false)
+        let want: Vec<(u64, u64)> = []
+        for n in g.nodes {
+            let who = if n.name == talkback.chain.VOICE { talkback.settings.MY_MIC } else if talkback.graph.is_app(g, n) && !elsewhere(g, n.id) { n.app.clone() } else { "" }
+            if who == "" { continue }
+            for i in 0..lanes.len() {
+                if lanes[i] == who && i < into.len() { pair(mut want, first(talkback.graph.ports_of(g, n.id, true), if who == talkback.settings.MY_MIC { 1 } else { 2 }), [into[i]]) }
+            }
+        }
+        settle(mut p, g, tap.id, want)
+    }
+    p
+}
+
+/// Plays on another device than the speakers. Listening to it would make PipeWire run both devices
+/// on one clock, which can crackle, so it is left alone.
+priv fn elsewhere(g: talkback.graph.Graph, id: u64) -> bool {
+    for l in g.links {
+        if l.from_node != id || !to_speakers(g, l.to_node) { continue }
+        for n in g.nodes { if n.id == l.to_node && n.name != g.speakers && !n.name.starts_with("talkback.") { return true } }
+    }
+    false
+}

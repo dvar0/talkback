@@ -1,0 +1,33 @@
+namespace talkback.levels
+
+fn moment(mut b: Vec<u8>, lane: u64, x: f32) {
+    for i in 0..LANES {
+        let bits = std.f32.to_bits(if i == lane { x } else { 0.0 })
+        for s in 0..4 { b.push(((bits >> (s.to_u32() * 8)) & 255).to_u8()) }
+    }
+}
+
+test "peaks land on their own lane, wherever the stream was cut" {
+    let b: Vec<u8> = []
+    for _ in 0..40 { moment(mut b, 2, -0.5) }
+    for cut in [0u64, 1, 37, 128, 500] {
+        let top: Vec<f32> = Vec.filled(LANES, 0.0)
+        peaks(b[cut..b.len()], cut, mut top)
+        for i in 0..LANES { assert top[i] == (if i == 2 { 0.5 } else { 0.0 }) }
+    }
+}
+
+test "full-scale sound reaches the knob, silence nothing" {
+    assert std.f32.abs(reach(0.125, 0.5) - 1.0) < 0.001
+    assert std.f32.abs(reach(0.125, 1.0) - 0.5) < 0.001
+    assert reach(0.0, 1.0) == 0.0
+    assert reach(0.5, 0.0) == 0.0
+}
+
+test "programs keep their lane while others come and go" {
+    let lanes: Vec<str> = []
+    seat(mut lanes, ["Zen", "FL Studio"])
+    assert lanes[0] == "Zen" && lanes[1] == "FL Studio"
+    seat(mut lanes, ["FL Studio", "Spotify"])
+    assert lanes[0] == "Spotify" && lanes[1] == "FL Studio"
+}

@@ -1,0 +1,55 @@
+namespace talkback.cli
+
+fn go(mut s: talkback.settings.Settings, line: str) -> str {
+    let args: Vec<str> = []
+    for w in line.split(" ") { args.push(w.clone()) }
+    try { edit(mut s, args)? ?? "none" } catch { Wrong { why } => "wrong: $why" }
+}
+
+test "changing settings by name" {
+    let s = talkback.settings.defaults()
+    assert go(mut s, "gain 15dB") == "Gain: boost +15 dB"
+    assert s.gain.boost == 15.0
+    assert go(mut s, "set gate.opens-at -50") == "Gate: opens at -50 dB"
+    assert go(mut s, "set comp.strength 6:1") == "Comp: strength 6 : 1"
+    assert go(mut s, "limit off") == "Limit is off"
+    assert !s.limit.on
+}
+
+test "EQ dots can be added, changed and removed" {
+    let s = talkback.settings.defaults()
+    assert go(mut s, "eq add bell 1.2k -3") == "Added bell 1.2 kHz -3 dB, 0.7 oct wide"
+    assert s.eq.bands.len() == 5
+    assert go(mut s, "eq set 5 -5 900") == "bell 900 Hz -5 dB, 0.7 oct wide"
+    assert go(mut s, "eq add low-cut 100") == "low cut 100 Hz"
+    assert s.eq.bands.len() == 5
+    assert go(mut s, "eq remove 5") == "Removed bell 900 Hz -5 dB, 0.7 oct wide"
+    assert go(mut s, "eq") == "none"
+}
+
+test "scenes and who hears what" {
+    let s = talkback.settings.defaults()
+    assert go(mut s, "scene freestyle") == "Scene is Freestyle"
+    assert talkback.settings.route_of(s, "FL Studio").them
+    assert go(mut s, "send Zen off") == "They don't hear Zen"
+    assert go(mut s, "hear FL Studio off") == "You don't hear FL Studio"
+    assert go(mut s, "hear myself on") == "You hear My mic"
+    assert s.hear_myself
+}
+
+test "mistakes change nothing and say what to do" {
+    let s = talkback.settings.defaults()
+    assert go(mut s, "gain loud") == "wrong: 'loud' is not a number"
+    assert go(mut s, "gain 99") == "wrong: gain.boost goes from 0 dB to +30 dB"
+    assert go(mut s, "send Discord on").starts_with("wrong: Discord always stays out")
+    assert go(mut s, "set gate.nope 1").starts_with("wrong: there is no setting")
+    assert go(mut s, "eq set 9 1").starts_with("wrong:")
+    assert go(mut s, "banana") == "none"
+    assert s == talkback.settings.defaults()
+}
+
+test "all EQ dots can go at once" {
+    let s = talkback.settings.defaults()
+    assert go(mut s, "eq clear") == "Removed all EQ dots"
+    assert s.eq.bands.len() == 0
+}

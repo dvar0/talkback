@@ -1,0 +1,9 @@
+/// The icon in the desktop bar. `tray.c` speaks to the desktop over D-Bus; this package only wraps it.
+Package {
+    name: "tray"
+    caps: []
+    ffi: .Some { value: Ffi {
+        symbols: ["talkback_tray_*"]
+        linux: Link { c_sources: ["tray.c"], c_flags: ["-std=c23"], libs: ["systemd", "m"] }
+    } }
+}

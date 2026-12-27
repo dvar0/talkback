@@ -1,0 +1,12 @@
+Package {
+    name: "talkback"
+    version: "0.1.0"
+    entry: "talkback.main"
+    deps: [
+        Dep { name: "motion" },
+        Dep { name: "tray", allow_ffi: true },
+        Dep { name: "ui", allow_ffi: true },
+        Dep { name: "ui.app", allow_ffi: true },
+        Dep { name: "ui.tokens" },
+    ]
+}

@@ -1,0 +1,146 @@
+/// Finds the picture that belongs to a program, the way the app menu does: through its launcher file.
+namespace talkback.icons
+
+pub const SIZE: u64 = 64
+
+pub struct Launcher {
+    /// All lowercase, except `icon`.
+    id: str
+    name: str = ""
+    class: str = ""
+    program: str = ""
+    icon: str = ""
+}
+
+pub struct Shelf {
+    launchers: Vec<Launcher> = []
+    looked: bool = false
+    /// What was already looked for, found or not.
+    asked: Vec<str> = []
+}
+
+priv const HELPERS: [str; 7] = ["flatpak", "sh", "bash", "steam", "python3", "gtk-launch", "distrobox"]
+
+priv fn low(s: str) -> str { talkback.cli.lower(s) }
+
+priv fn bare(s: str) -> str { if s.ends_with(".exe") || s.ends_with(".bin") { s[0..s.len() - 4].clone() } else { s.clone() } }
+
+priv fn helper(s: str) -> bool {
+    for h in HELPERS { if h == s { return true } }
+    false
+}
+
+/// The program a launcher starts. Helpers that start something else say nothing about who it is.
+priv fn program_of(exec: str) -> str {
+    for w in exec.split(" ") {
+        let word = std.text.replace(w, "\"", "")
+        if word == "" || word.contains("=") { continue }
+        let last = word.clone()
+        for part in word.split("/") { last = part.clone() }
+        if last == "env" { continue }
+        return if helper(low(last)) { "" } else { bare(low(last)) }
+    }
+    ""
+}
+
+/// Reads a `.desktop` file. `id` is its name without the ending.
+pub fn launcher(id: str, text: str) -> Option<Launcher> {
+    let l = Launcher { id: low(id) }
+    let open = false
+    for line in text.split("\n") {
+        if line.starts_with("[") {
+            if open { break }
+            open = line.starts_with("[Desktop Entry]")
+        }
+        if !open { continue }
+        if line.starts_with("Name=") { l.name = low(line[5..line.len()].clone()) }
+        if line.starts_with("StartupWMClass=") { l.class = bare(low(line[15..line.len()].clone())) }
+        if line.starts_with("Icon=") { l.icon = line[5..line.len()].clone() }
+        if line.starts_with("Exec=") { l.program = program_of(line[5..line.len()].clone()) }
+    }
+    if l.icon == "" { .None } else { .Some(l) }
+}
+
+/// The icon for a program known by any of these names; the first names count most.
+pub fn best(list: Vec<Launcher>, names: Vec<str>) -> Option<str> {
+    for name in names {
+        let n = bare(low(name))
+        if n == "" { continue }
+        for l in list { if l.id == n || l.id.ends_with(".$n") { return .Some(l.icon.clone()) } }
+        for l in list { if l.class == n || l.program == n { return .Some(l.icon.clone()) } }
+        for l in list { if l.name == n { return .Some(l.icon.clone()) } }
+    }
+    // "YARG" is also "YARG (Stable)".
+    for name in names {
+        for l in list { if name != "" && l.name.starts_with("${low(name)} ") { return .Some(l.icon.clone()) } }
+    }
+    .None
+}
+
+priv fn homes() -> Vec<str> needs { std.sys.Env } {
+    let home = std.sys.Env.var_non_empty("HOME") ?? "."
+    let out: Vec<str> = [std.sys.Env.var_non_empty("XDG_DATA_HOME") ?? "$home/.local/share"]
+    let more = std.sys.Env.var_non_empty("XDG_DATA_DIRS") ?? "/usr/local/share:/usr/share"
+    for d in "$more:$home/.local/share/flatpak/exports/share:/var/lib/flatpak/exports/share".split(":") {
+        if d != "" && !out.contains(d) { out.push(d.clone()) }
+    }
+    out
+}
+
+priv fn launchers() -> Vec<Launcher> needs { std.sys.Env, std.sys.Fs } {
+    let out: Vec<Launcher> = []
+    for d in homes() {
+        let list = std.sys.Fs.list("$d/applications") ?? []
+        for e in list {
+            if !e.name.ends_with(".desktop") { continue }
+            let text = std.sys.Fs.read_text("$d/applications/${e.name}") ?? ""
+            if launcher(e.name[0..e.name.len() - 8].clone(), text) is .Some(l) { out.push(move l) }
+        }
+    }
+    out
+}
+
+priv fn file_of(icon: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if icon.starts_with("/") { return icon.clone() }
+    let dirs = homes()
+    for size in ["128x128", "256x256", "96x96", "64x64", "512x512", "48x48", "scalable"] {
+        for d in dirs {
+            for end in ["png", "svg"] {
+                let f = "$d/icons/hicolor/$size/apps/$icon.$end"
+                if std.sys.Fs.exists(f) ?? false { return f }
+            }
+        }
+    }
+    for d in dirs {
+        for end in ["", ".png", ".svg", ".xpm"] {
+            let f = "$d/pixmaps/$icon$end"
+            if std.sys.Fs.exists(f) ?? false { return f }
+        }
+    }
+    ""
+}
+
+/// The picture as `SIZE` by `SIZE` RGBA, or nothing. Looks only once for the same names.
+pub fn fetch(mut s: Shelf, names: Vec<str>, run_dir: str) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let key = ""
+    for n in names { key.push("|"); key.push(n) }
+    if s.asked.contains(key) { return .None }
+    s.asked.push(move key)
+    if !s.looked { s.looked = true; s.launchers = launchers() }
+    let file = if best(s.launchers, names) is .Some(icon) { file_of(icon) } else { "" }
+    if file == "" { return .None }
+    if file.ends_with(".svg") {
+        // ImageMagick may start a whole Inkscape for these.
+        let png = "$run_dir/icon.png"
+        std.sys.Fs.make_dir_all(run_dir) ?? ()
+        if talkback.engine.quietly("rsvg-convert", ["-w", "$SIZE", "-h", "$SIZE", "-a", "-o", png.clone(), file.clone()]) { file = png }
+    }
+    let c = std.sys.command("magick")
+    for a in ["-background", "none", file, "-resize", "${SIZE}x$SIZE", "-gravity", "center", "-extent", "${SIZE}x$SIZE", "-depth", "8", "rgba:-"] { std.sys.arg(mut c, a) }
+    let got: Vec<u8> = try { std.sys.run_bytes(c, 1000000)?.stdout } catch { std.sys.IoError { .. } => [] }
+    // An icon with several sizes inside comes out several times; the first will do.
+    let whole = SIZE * SIZE * 4
+    if got.len() < whole { return .None }
+    got.truncate(whole)
+    .Some(got)
+}

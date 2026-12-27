@@ -1,0 +1,201 @@
+/// The picture: your last eight seconds, and what the open step does to them.
+namespace talkback.window
+
+/// How many readings one column covers, and how many columns fit across.
+priv const PER: u64 = 15
+priv const COLS: f32 = 100.0
+
+/// The picture as heights, one per column, left to right.
+struct Shape { x: Vec<f32>, before: Vec<f32>, after: Vec<f32> }
+
+priv fn mean(v: Vec<f32>, from: i64) -> f32 {
+    let sum: f32 = 0.0
+    let n: f32 = 0.0
+    for i in from..from + PER.to_i64() {
+        if i >= 0 && i < v.len().to_i64() {
+            // Below the bottom of the picture is all the same to the eye.
+            sum += std.f32.max(v[i.to_u64()], -72.0)
+            n += 1.0
+        }
+    }
+    if n > 0.0 { sum / n } else { -72.0 }
+}
+
+/// Averages neighbours so the outline is one soft line.
+priv fn soften(v: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(v.len())
+    let last = v.len().to_i64() - 1
+    for i in 0..v.len().to_i64() {
+        let l1 = v[(if i < 1 { 0 } else { i - 1 }).to_u64()]
+        let l2 = v[(if i < 2 { 0 } else { i - 2 }).to_u64()]
+        let r1 = v[(if i + 1 > last { last } else { i + 1 }).to_u64()]
+        let r2 = v[(if i + 2 > last { last } else { i + 2 }).to_u64()]
+        out.push(v[i.to_u64()] * 0.375 + (l1 + r1) * 0.25 + (l2 + r2) * 0.0625)
+    }
+    out
+}
+
+priv fn shape(a: App, w: f32, h: f32) -> Shape {
+    let xs: Vec<f32> = []
+    let b: Vec<f32> = []
+    let c: Vec<f32> = []
+    let per = PER.to_f64()
+    let last = std.f64.floor(a.edge / per).to_i64() + 1
+    // Reading number of the first one still kept.
+    let first = a.heard.to_i64() - a.voice.len().to_i64()
+    let n = COLS.to_i64() + 3
+    for k in 0..n {
+        let col = last - n + 1 + k
+        let at = col * PER.to_i64() - first
+        xs.push(w - ((a.edge - (col.to_f64() + 0.5) * per) / per).to_f32() * w / COLS)
+        b.push(mean(a.trace.before, at))
+        c.push(mean(a.trace.after, at))
+    }
+    let bs = soften(b)
+    let cs = soften(c)
+    for i in 0..bs.len() { bs[i] = y_of(bs[i], h); cs[i] = y_of(cs[i], h) }
+    Shape { x: move xs, before: move bs, after: move cs }
+}
+
+/// Fills from the line down to the bottom, along the same curve `outline` draws.
+priv fn area(mut v: ui.View<Msg>, x: Vec<f32>, y: Vec<f32>, h: f32, ink: ui.Color) {
+    let n = x.len()
+    if n < 3 { return }
+    let t: Vec<ui.engine.TriInst> = Vec.with_capacity(n * 8)
+    let (px, py) = (x[0], y[0])
+    let (ax, ay) = (px, py)
+    for i in 1..n - 1 {
+        let (qx, qy) = ((x[i] + x[i + 1]) / 2.0, (y[i] + y[i + 1]) / 2.0)
+        for k in 1..=4 {
+            let u = k.to_f32() / 4.0
+            let (o, m, e) = ((1.0 - u) * (1.0 - u), 2.0 * u * (1.0 - u), u * u)
+            let (bx, by) = (px * o + x[i] * m + qx * e, py * o + y[i] * m + qy * e)
+            slice(mut t, ax, ay, bx, by, h, ink)
+            ax = bx
+            ay = by
+        }
+        px = qx
+        py = qy
+    }
+    v.tris(t.view_of())
+}
+
+/// One upright slice under a line. Only the line itself is softened, so slices meet without seams.
+priv fn slice(mut t: Vec<ui.engine.TriInst>, ax: f32, ay: f32, bx: f32, by: f32, h: f32, ink: ui.Color) {
+    let ab = ui.engine.TRI_SHARP_AB
+    let rest = ui.engine.TRI_SHARP_BC | ui.engine.TRI_SHARP_CA
+    t.push(ui.engine.tri_solid(ax, ay, bx, by, bx, h, ink, 1.0, ui.engine.NO_CLIP, rest))
+    t.push(ui.engine.tri_solid(ax, ay, bx, h, ax, h, ink, 1.0, ui.engine.NO_CLIP, ab | rest))
+}
+
+priv fn outline(mut c: ui.canvas.Ctx, x: Vec<f32>, y: Vec<f32>, width: f32, ink: ui.Color) {
+    let st = ui.canvas.StrokeStyle { width, ink, caps: ui.CAP_ROUND }
+    let n = x.len()
+    if n < 3 { return }
+    let p = ui.canvas.Pt.new(x[0], y[0])
+    for i in 1..n - 1 {
+        let q = ui.canvas.Pt.new((x[i] + x[i + 1]) / 2.0, (y[i] + y[i + 1]) / 2.0)
+        c.quad_bezier(p, ui.canvas.Pt.new(x[i], y[i]), q, st)
+        p = q
+    }
+}
+
+/// A filled circle with a ring around it.
+priv fn dot(mut c: ui.canvas.Ctx, x: f32, y: f32, r: f32, ink: ui.Color, ring: ui.Color) {
+    let a = ui.canvas.Pt.new(x - 0.01, y)
+    let b = ui.canvas.Pt.new(x + 0.01, y)
+    c.line(a, b, ui.canvas.StrokeStyle { width: (r + 1.25) * 2.0, ink: ring, caps: ui.CAP_ROUND })
+    c.line(a, b, ui.canvas.StrokeStyle { width: (r - 1.25) * 2.0, ink, caps: ui.CAP_ROUND })
+}
+
+pub fn draw_picture(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    if a.step is .Eq { draw_eq(a, mut v, w, h) } else { draw_voice(a, mut v, w, h) }
+}
+
+priv fn draw_voice(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let t = a.theme
+    let sh = shape(a, w, h)
+    let on = talkback.settings.is_on(a.s, a.step)
+    let gone = if a.step is .Gate || a.step is .Noise || a.step is .Bleed { ui.Color.mix_srgb(t.pic, t.fill, 0.45) }
+        else if a.step is .Gain { t.fill } else { t.deep }
+    let left = if a.step is .Gain { ui.Color.mix_srgb(t.pic, t.fill, 0.5) } else { t.fill }
+    if a.step is .Gain {
+        area(mut v, sh.x, sh.after, h, left)
+        area(mut v, sh.x, sh.before, h, gone)
+    } else {
+        area(mut v, sh.x, sh.before, h, gone)
+        area(mut v, sh.x, sh.after, h, left)
+    }
+    let line: Option<f32> = match line_of(a.step) {
+        .Some(k) => if on { .Some(y_of(talkback.settings.read(a.s, k, 0), h)) } else { .None }
+        .None => .None
+    }
+    v.canvas("art", ui.Size { w, h }) { mut c, _t =>
+        outline(mut c, sh.x, sh.after, 2.5, t.line)
+        if line is .Some(y) {
+            c.line(ui.canvas.Pt.new(24.0, y), ui.canvas.Pt.new(w - 44.0, y), ui.canvas.StrokeStyle {
+                width: 2.0, ink: t.ink, dash_period: 8.0, dash_duty: 0.25, caps: ui.CAP_DASH
+            })
+            dot(mut c, w - 30.0, y, 9.0, t.ink, t.line)
+        }
+    }
+    touch(mut v)
+}
+
+priv fn draw_eq(a: App, mut v: ui.View<Msg>, w: f32, h: f32) {
+    let t = a.theme
+    let xs: Vec<f32> = []
+    let voice: Vec<f32> = []
+    let curve: Vec<f32> = []
+    let boost = if a.s.gain.on { a.s.gain.boost } else { 0.0 }
+    let steps: u64 = 96
+    for i in 0..=steps + 1 {
+        let x = (i.to_f32() - 0.5) / steps.to_f32() * w
+        let bar = talkback.settings.clamp(x / w, 0.0, 1.0) * (talkback.sound.BARS - 1).to_f32()
+        let lo = bar.to_u64()
+        let hi = std.num.min<u64>(lo + 1, talkback.sound.BARS - 1)
+        let part = bar - lo.to_f32()
+        let db = a.bars[lo] * (1.0 - part) + a.bars[hi] * part
+        let eq = talkback.sound.curve_db(a.s.eq, freq_at(talkback.settings.clamp(x, 0.0, w), w))
+        let tall = talkback.settings.clamp((db + boost + eq + 78.0) / 78.0, 0.0, 1.0)
+        xs.push(x)
+        voice.push(tall)
+        curve.push(talkback.settings.clamp(eq_y(eq, h), -20.0, h + 20.0))
+    }
+    let soft = soften(soften(voice))
+    for i in 0..soft.len() { soft[i] = h - 6.0 - soft[i] * (h - 70.0) }
+    area(mut v, xs, soft, h, t.fill)
+    v.canvas("art", ui.Size { w, h }) { mut c, _t =>
+        outline(mut c, xs, curve, 2.5, t.line)
+        for i in 0..a.s.eq.bands.len() {
+            let (x, y) = dot_at(a, i, w, h)
+            if i != a.dot { dot(mut c, x, y, 7.0, t.deep, t.line) }
+        }
+        if a.dot < a.s.eq.bands.len() {
+            let (x, y) = dot_at(a, a.dot, w, h)
+            dot(mut c, x, y, 10.0, t.ink, t.line)
+        }
+    }
+    touch(mut v)
+    for m in [(100.0f32, "100"), (1000.0, "1k"), (8000.0, "8k")] {
+        let st = v.style(ui.Style { pad: ui.Insets { left: x_of(m.0, w) - 20.0, top: h - 24.0, right: 0.0, bottom: 0.0 } })
+        let ink = v.style(ui.Style { color: .Some(t.soft), font: ui.Font.aligned(13.0, ui.FACE_REGULAR, .Center) })
+        v.col("mark${m.1}", ui.Box { w: .Fill, h: .Fill, style: st }) { mut v =>
+            v.text_box("t", m.1, .Fixed(40.0), .Fixed(18.0), ink)
+        }
+    }
+}
+
+/// Dragging anywhere on the picture moves its line or its dots.
+priv fn touch(mut v: ui.View<Msg>) {
+    v.on_input { move ev =>
+        match ev.kind {
+            .Down { button, clicks } => if button is .Left {
+                .Send(.Press { x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h, clicks })
+            } else { .Pass }
+            .Move => .Send(.Pull { x: ev.x, y: ev.y, w: ev.rect.w, h: ev.rect.h })
+            .Up { .. } | .Cancel => .Send(.LetGo)
+            _ => .Pass
+        }
+    }
+}

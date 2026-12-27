@@ -1,0 +1,4 @@
+#!/bin/sh
+# Checks the bleed plugin on made-up sound. Takes a few seconds.
+cd "$(dirname "$0")/.." && mkdir -p build &&
+${CC:-cc} -std=c23 -O3 -ffast-math -fno-finite-math-only -fvisibility=hidden bleed/test.c -o build/test-bleed -lm && exec build/test-bleed
