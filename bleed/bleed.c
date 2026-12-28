@@ -16,7 +16,11 @@
 typedef float complex cf;
 enum { B = 256, N = 2 * B, K = B + 1, PARTS = 20, EACH = 4 };
 // How much the room may change from one block to the next. Lower learns faster and is less exact.
+// What was learned fades by as much, and it has to: web audio has next to nothing above 16 kHz, so nothing
+// corrects the filter there. Without the fading it grows for minutes, unheard, and blasts at the next sound.
 #define KEEP 0.999f
+// No room makes the speakers this loud in the mic. A filter that says so is broken.
+#define BROKEN 10.0f
 #define PI 3.14159265f
 
 typedef struct {
@@ -26,8 +30,8 @@ typedef struct {
     cf x[2][PARTS][K], w[2][PARTS][K], rest[K];
     float p[2][PARTS][K], noise[K];
     float ref[2][N], err[B];
-    float in_power, out_power, wet;
-    int at, pos, tidy;
+    float in_power, out_power, wet, mic_now, gone_now;
+    int at, pos, tidy, broken;
 } Bleed;
 
 static void fft(const Bleed *b, cf *restrict x, int back) {
@@ -55,11 +59,16 @@ static void join(cf *t, const cf *a, const cf *c) {
 
 static float power(cf v) { return crealf(v) * crealf(v) + cimagf(v) * cimagf(v); }
 
-static void forget(Bleed *b) {
-    memset(b->x, 0, sizeof b->x); memset(b->w, 0, sizeof b->w); memset(b->rest, 0, sizeof b->rest);
-    memset(b->ref, 0, sizeof b->ref); memset(b->noise, 0, sizeof b->noise);
+// Only what was learned; what the speakers are playing stays.
+static void unlearn(Bleed *b) {
+    memset(b->w, 0, sizeof b->w); memset(b->noise, 0, sizeof b->noise);
     for (int h = 0; h < 2; h++) for (int l = 0; l < PARTS; l++) for (int k = 0; k < K; k++) b->p[h][l][k] = 1e-2f;
-    b->in_power = b->out_power = 0; b->wet = 1; b->at = b->pos = b->tidy = 0;
+    b->in_power = b->out_power = b->mic_now = b->gone_now = 0; b->wet = 1; b->broken = 0;
+}
+static void forget(Bleed *b) {
+    unlearn(b);
+    memset(b->x, 0, sizeof b->x); memset(b->rest, 0, sizeof b->rest); memset(b->ref, 0, sizeof b->ref);
+    b->at = b->pos = b->tidy = 0;
 }
 
 static void learn(Bleed *b) {
@@ -86,7 +95,7 @@ static void learn(Bleed *b) {
         float *p = b->p[h][l];
         for (int k = 0; k < K; k++) {
             float g = p[k] / den[k];
-            w[k] += g * conjf(x[k]) * e[k];
+            w[k] = KEEP * (w[k] + g * conjf(x[k]) * e[k]);
             p[k] = KEEP * KEEP * (1 - 0.5f * g * power(x[k])) * p[k] + (1 - KEEP * KEEP) * power(w[k]) + 1e-12f;
         }
     }
@@ -102,7 +111,7 @@ static void learn(Bleed *b) {
 }
 
 static void next_block(Bleed *b) {
-    learn(b);
+    if (b->broken) unlearn(b); else learn(b);
     b->at = (b->at + PARTS - 1) % PARTS;
     for (int h = 0; h < 2; h++) { memcpy(b->ref[h], b->ref[h] + B, B * 4); memset(b->ref[h] + B, 0, B * 4); }
     memset(b->rest, 0, sizeof b->rest);
@@ -139,14 +148,21 @@ static void run(void *self, unsigned long count) {
         join(t, sum, none);
         fft(b, t, 1);
         for (int i = 0; i < n; i++) {
-            float m = mic[i], e = m - crealf(t[B + b->pos + i]);
-            if (!isfinite(m)) m = e = 0;
+            float m = mic[i], gone = crealf(t[B + b->pos + i]);
+            if (!isfinite(m)) m = 0;
+            if (!(fabsf(gone) < BROKEN)) { gone = 0; b->broken = 1; }
+            float e = m - gone;
             b->err[b->pos + i] = e;
             b->in_power += 0.0002f * (m * m - b->in_power);
             b->out_power += 0.0002f * (e * e - b->out_power);
             // If it ever adds more than it takes away, step aside until it has learned better.
             b->wet += 0.002f * ((b->out_power <= b->in_power * 1.05f) - b->wet);
-            out[i] = m + b->wet * (e - m);
+            // That takes a moment to notice. What is taken away was in the mic, so it can't be much louder
+            // than the mic; when it is, less of it is taken, at once.
+            b->mic_now += 0.005f * (m * m - b->mic_now);
+            b->gone_now += 0.005f * (gone * gone - b->gone_now);
+            float over = b->gone_now / (2 * b->mic_now + 1e-12f);
+            out[i] = m - b->wet * gone * (over > 1 ? 1 / (over * over) : 1);
         }
         b->pos += n; mic += n; left += n; right += n; out += n; count -= (unsigned long)n;
         if (b->pos == B) next_block(b);
